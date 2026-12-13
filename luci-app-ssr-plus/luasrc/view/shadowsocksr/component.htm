@@ -155,27 +155,33 @@
 
 	var compReqSeq = 0;
 	var geoReqSeq = 0;
+	var compReqQueue = [];
+	var compReqBusy = false;
 
-	function componentReqJson(url, params, timeoutMs, cb) {
+	function drainCompQueue() {
+		if (compReqBusy || !compReqQueue.length) return;
+		compReqBusy = true;
+		var job = compReqQueue.shift();
 		var xhr = new XMLHttpRequest();
 		var parts = [];
-		if (params) {
-			for (var k in params) {
-				if (Object.prototype.hasOwnProperty.call(params, k) && params[k] !== undefined && params[k] !== null) {
-					parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
+		if (job.params) {
+			for (var k in job.params) {
+				if (Object.prototype.hasOwnProperty.call(job.params, k) && job.params[k] !== undefined && job.params[k] !== null) {
+					parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(job.params[k]));
 				}
 			}
 		}
-		var fullUrl = parts.length ? (url + (url.indexOf('?') === -1 ? '?' : '&') + parts.join('&')) : url;
+		var fullUrl = parts.length ? (job.url + (job.url.indexOf('?') === -1 ? '?' : '&') + parts.join('&')) : job.url;
 		var done = false;
 		function finish(rv, err) {
 			if (done) return;
 			done = true;
-			cb(xhr, rv, err);
+			compReqBusy = false;
+			try { job.cb(xhr, rv, err); } finally { drainCompQueue(); }
 		}
 		xhr.open('GET', fullUrl, true);
 		xhr.withCredentials = true;
-		xhr.timeout = timeoutMs || 35000;
+		xhr.timeout = job.timeoutMs || 35000;
 		xhr.onload = function() {
 			var parsed = null;
 			try { parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch (e) {}
@@ -189,6 +195,11 @@
 		xhr.ontimeout = function() { finish({ error: 'request_timeout' }, 'request_timeout'); };
 		xhr.onabort = function() { finish({ error: 'request_aborted' }, 'request_aborted'); };
 		try { xhr.send(null); } catch (e) { finish({ error: String(e && e.message || e) }, 'send_error'); }
+	}
+
+	function componentReqJson(url, params, timeoutMs, cb) {
+		compReqQueue.push({ url: url, params: params, timeoutMs: timeoutMs, cb: cb });
+		drainCompQueue();
 	}
 
 	function queryComponentInfo(button, doUpgrade) {
