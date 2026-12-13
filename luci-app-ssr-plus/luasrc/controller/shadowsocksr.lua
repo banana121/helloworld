@@ -9,6 +9,7 @@ require "luci.sys"
 local i18n = require "luci.i18n"
 local datatypes = require "luci.cbi.datatypes"
 local json = require "luci.jsonc"
+local xml = require "luci.xml"
 local uci = require "luci.model.uci".cursor()
 local translate = i18n.translate
 
@@ -16,6 +17,9 @@ local CLASH_API_PORT = "16756"
 local COMPONENT_HELPER = "/usr/share/shadowsocksr/update_components.sh"
 local SERVER_DETECT_CACHE = "/tmp/ssrplus_server_detect.json"
 local SERVER_DETECT_LOCK = "/tmp/ssrplus_server_detect.lock"
+local SUBSCRIBE_LOCK_FILE = "/var/lock/ssrplus_subscribe.lock"
+local SUBSCRIBE_STATUS_FILE = "/tmp/ssrplus_subscribe.status"
+local SUBSCRIBE_PID_FILE = "/var/run/ssrplus_subscribe.pid"
 local CLASH_RULES_DIR = "/etc/ssrplus/clash"
 local SUPPORTED_COMPONENTS = {
 	mainprogram = true,
@@ -64,9 +68,21 @@ local function normalize_client_ip(value)
 	return ""
 end
 
+local function is_valid_sid(sid)
+	return type(sid) == "string" and sid:match("^[%w_]+$") ~= nil
+end
+
+local function is_valid_host(host)
+	host = trim(host)
+	if host == "" or host:find("[%s'\"`$;|&<>\\]") then
+		return false
+	end
+	return datatypes.host(host) or datatypes.ipaddr(host) or host:match("^[%w%.%-%:]+$") ~= nil
+end
+
 local function get_clash_client_rule_csv_path(sid)
 	sid = trim(sid)
-	if sid == "" then
+	if not is_valid_sid(sid) then
 		return nil
 	end
 	return string.format("%s/%s.csv", CLASH_RULES_DIR, sid)
@@ -212,9 +228,12 @@ local function detect_tls_handshake_ms(domain, port, path, resolve_host, server_
 	end
 
 	local final_host = (resolve_host and resolve_host ~= "") and resolve_host or domain
+	if not is_valid_host(final_host) then
+		return nil
+	end
 	local resolve_arg = ""
-	if server_ip and server_ip ~= "" and final_host ~= server_ip then
-		resolve_arg = string.format("--resolve '%s:%d:%s' ", final_host, port, server_ip)
+	if server_ip and server_ip ~= "" and final_host ~= server_ip and is_valid_host(server_ip) then
+		resolve_arg = "--resolve " .. luci.util.shellquote(string.format("%s:%d:%s", final_host, port, server_ip)) .. " "
 	end
 
 	local ws_headers = ""
@@ -229,10 +248,12 @@ local function detect_tls_handshake_ms(domain, port, path, resolve_host, server_
 	end
 
 	local host_header = (final_host and final_host ~= "") and ("-H " .. luci.util.shellquote("Host: " .. final_host) .. " ") or ""
-	local url = string.format("https://%s:%d%s", final_host, port, path or "")
+	local safe_path = tostring(path or ""):gsub("[\r\n]", "")
+	local url_host = is_ipv6_address(final_host) and ("[" .. final_host .. "]") or final_host
+	local url = string.format("https://%s:%d%s", url_host, port, safe_path)
 	local cmd = string.format(
-		"curl --http1.1 -m 3 -ksS -o /dev/null %s%s%s -w 'time_connect=%%{time_connect}\\ntime_appconnect=%%{time_appconnect}\\nhttp_code=%%{http_code}' '%s' 2>/dev/null",
-		resolve_arg, host_header, ws_headers, url
+		"curl --http1.1 -m 3 -ksS -o /dev/null %s%s%s -w 'time_connect=%%{time_connect}\\ntime_appconnect=%%{time_appconnect}\\nhttp_code=%%{http_code}' %s 2>/dev/null",
+		resolve_arg, host_header, ws_headers, luci.util.shellquote(url)
 	)
 	local result = luci.sys.exec(cmd) or ""
 	local appconnect = tonumber(result:match("time_appconnect=([0-9.]+)"))
@@ -316,10 +337,14 @@ local function get_clash_secret(sid)
 end
 
 local function get_clash_cache_file(sid)
+	sid = trim(sid)
+	if not is_valid_sid(sid) then return nil end
 	return "/etc/ssrplus/clash/" .. sid .. ".yaml"
 end
 
 local function get_clash_state_file(sid)
+	sid = trim(sid)
+	if not is_valid_sid(sid) then return nil end
 	return "/etc/ssrplus/clash/" .. sid .. ".cache.db"
 end
 
@@ -536,7 +561,12 @@ local function with_detect_cache_lock(fn)
 			end
 			return nil
 		end
-		nixio.nanosleep(0, 50000000)
+		local st = nixio.fs.stat(SERVER_DETECT_LOCK)
+		if st and st.mtime and (os.time() - st.mtime) > 15 then
+			nixio.fs.rmdir(SERVER_DETECT_LOCK)
+		else
+			nixio.nanosleep(0, 50000000)
+		end
 	end
 	return nil
 end
@@ -638,7 +668,7 @@ end
 
 function index()
 	if not nixio.fs.access("/etc/config/shadowsocksr") then
-		call("act_reset")
+		return
 	end
 	local page
 	page = entry({"admin", "services", "shadowsocksr"}, alias("admin", "services", "shadowsocksr", "client"), _("ShadowSocksR Plus+"), 10)
@@ -651,9 +681,10 @@ function index()
 	entry({"admin", "services", "shadowsocksr", "server"}, arcombine(cbi("shadowsocksr/server"), cbi("shadowsocksr/server-config")), _("SSR Server"), 60).leaf = true
 	entry({"admin", "services", "shadowsocksr", "component"}, form("shadowsocksr/component"), _("Component Update"), 65).leaf = true
 	entry({"admin", "services", "shadowsocksr", "status"}, form("shadowsocksr/status"), _("Status"), 70).leaf = true
-	entry({"admin", "services", "shadowsocksr", "check"}, call("check_status"))
-	entry({"admin", "services", "shadowsocksr", "refresh"}, call("refresh_data"))
-	entry({"admin", "services", "shadowsocksr", "subscribe"}, call("subscribe"))
+	entry({"admin", "services", "shadowsocksr", "check"}, call("check_status")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "refresh"}, call("refresh_data")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "subscribe"}, call("subscribe")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "subscribe_status"}, call("subscribe_status")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "component_local_status"}, call("component_local_status")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "component_set_mirror"}, call("component_set_mirror")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "component_status"}, call("component_status")).leaf = true
@@ -662,20 +693,20 @@ function index()
 	entry({"admin", "services", "shadowsocksr", "geo_local_status"}, call("geo_local_status")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "geo_status"}, call("geo_status")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "geo_upgrade"}, call("geo_upgrade")).leaf = true
-	entry({"admin", "services", "shadowsocksr", "checkport"}, call("check_port"))
+	entry({"admin", "services", "shadowsocksr", "checkport"}, call("check_port")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "log"}, form("shadowsocksr/log"), _("Log"), 80).leaf = true
 	entry({"admin", "services", "shadowsocksr", "get_log"}, call("get_log")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "clear_log"}, call("clear_log")).leaf = true
-	entry({"admin", "services", "shadowsocksr", "run"}, call("act_status"))
-	entry({"admin", "services", "shadowsocksr", "ping"}, call("act_ping"))
+	entry({"admin", "services", "shadowsocksr", "run"}, call("act_status")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "ping"}, call("act_ping")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "save_order"}, call("save_order")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "delete_node"}, call("act_delete_node")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "add_subscribe_item"}, call("add_subscribe_item")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "delete_subscribe_item"}, call("delete_subscribe_item")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "toggle_subscribe_item_enabled"}, call("toggle_subscribe_item_enabled")).leaf = true
-	entry({"admin", "services", "shadowsocksr", "reset"}, call("act_reset"))
-	entry({"admin", "services", "shadowsocksr", "restart"}, call("act_restart"))
-	entry({"admin", "services", "shadowsocksr", "delete"}, call("act_delete"))
+	entry({"admin", "services", "shadowsocksr", "reset"}, call("act_reset")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "restart"}, call("act_restart")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "delete"}, call("act_delete")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "clash_panel"}, call("clash_panel")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "clash_groups"}, call("clash_groups")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "clash_switch"}, call("clash_switch")).leaf = true
@@ -690,13 +721,113 @@ function index()
 	entry({"admin", "services", "shadowsocksr", "backup"}, call("create_backup")).leaf = true
 end
 
+local function is_subscribe_pid_alive()
+	local pid_str = trim(nixio.fs.readfile(SUBSCRIBE_PID_FILE) or "")
+	local pid = tonumber(pid_str)
+	if not pid or pid <= 1 then
+		return false
+	end
+	return nixio.fs.access("/proc/" .. tostring(pid))
+end
+
+local function read_log_tail(max_bytes)
+	max_bytes = max_bytes or 131072
+	local f = io.open("/var/log/ssrplus.log", "r")
+	if not f then
+		return ""
+	end
+	local size = f:seek("end") or 0
+	if size > max_bytes then
+		f:seek("set", size - max_bytes)
+	else
+		f:seek("set", 0)
+	end
+	local content = f:read("*a") or ""
+	f:close()
+	return content
+end
+
 function subscribe()
+	local sid = trim(luci.http.formvalue("sid") or "")
+	if sid ~= "" and not is_valid_sid(sid) then
+		luci.http.status(400, "Bad Request")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ ret = 1, error = "invalid_sid" })
+		return
+	end
+
+	-- 避免重复并发执行：若已有订阅任务正在运行，直接通知前端接管轮询
+	if is_subscribe_pid_alive() then
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ ret = 0, async = true, started = true, running = true, already_running = true })
+		return
+	end
+
 	nixio.fs.remove(SERVER_DETECT_CACHE)
-	local sid = luci.http.formvalue("sid") or ""
-	local subscribe_arg = sid ~= "" and (" " .. luci.util.shellquote(sid)) or ""
-	local ret = luci.sys.call(": > /var/log/ssrplus.log && /usr/bin/lua /usr/share/shadowsocksr/subscribe.lua" .. subscribe_arg .. " >>/var/log/ssrplus.log 2>&1")
+	nixio.fs.mkdirr("/var/lock")
+	nixio.fs.mkdirr("/var/log")
+	nixio.fs.mkdirr("/var/run")
+	nixio.fs.writefile("/var/log/ssrplus.log", "")
+	nixio.fs.writefile(SUBSCRIBE_STATUS_FILE, json.stringify({
+		running = true,
+		code = -1,
+		started_at = os.time(),
+		sid = sid
+	}))
+
+	local runner = [[sh -c 'exec 9>"$1"; flock -n 9 || exit 0; echo $$ > "$2"; if [ -n "$4" ]; then /usr/bin/lua /usr/share/shadowsocksr/subscribe.lua "$4" >>/var/log/ssrplus.log 2>&1 9>&-; else /usr/bin/lua /usr/share/shadowsocksr/subscribe.lua >>/var/log/ssrplus.log 2>&1 9>&-; fi; rc=$?; printf "{\"running\":false,\"code\":%d,\"finished_at\":%s}\n" "$rc" "$(date +%s)" > "$3.tmp" && mv -f "$3.tmp" "$3"; rm -f "$2"' _ ]]
+		.. luci.util.shellquote(SUBSCRIBE_LOCK_FILE) .. " "
+		.. luci.util.shellquote(SUBSCRIBE_PID_FILE) .. " "
+		.. luci.util.shellquote(SUBSCRIBE_STATUS_FILE) .. " "
+		.. luci.util.shellquote(sid) .. " </dev/null >/dev/null 2>&1 &"
+	local rc = luci.sys.call(runner)
 	luci.http.prepare_content("application/json")
-	luci.http.write_json({ret = ret})
+	if rc ~= 0 then
+		nixio.fs.writefile(SUBSCRIBE_STATUS_FILE, json.stringify({
+			running = false,
+			code = rc,
+			finished_at = os.time(),
+			error = "spawn_failed"
+		}))
+		luci.http.write_json({ ret = rc, async = true, started = false, running = false, error = "spawn_failed" })
+		return
+	end
+	luci.http.write_json({ ret = 0, async = true, started = true, running = true })
+end
+
+function subscribe_status()
+	local raw = nixio.fs.readfile(SUBSCRIBE_STATUS_FILE)
+	local st = (raw and raw ~= "") and json.parse(raw) or nil
+	local running = false
+	local code = 0
+
+	if type(st) == "table" then
+		running = st.running == true
+		code = tonumber(st.code) or 0
+		if running and not is_subscribe_pid_alive() then
+			local started_at = tonumber(st.started_at) or 0
+			if started_at > 0 and (os.time() - started_at) > 2 then
+				running = false
+				code = 1
+				nixio.fs.writefile(SUBSCRIBE_STATUS_FILE, json.stringify({
+					running = false,
+					code = 1,
+					finished_at = os.time(),
+					error = "aborted"
+				}))
+			end
+		end
+	elseif is_subscribe_pid_alive() then
+		running = true
+		code = -1
+	end
+
+	luci.http.prepare_content("application/json")
+	luci.http.write_json({
+		running = running,
+		code = code,
+		log = read_log_tail(131072)
+	})
 end
 
 function save_order()
@@ -789,23 +920,24 @@ function save_order()
 end
 
 function act_delete_node()
-	local sid = luci.http.formvalue("sid")
+	local sid = trim(luci.http.formvalue("sid"))
 
-	if not sid or sid == "" then
+	if not is_valid_sid(sid) then
+		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "missing sid" })
+		luci.http.write_json({ ret = 0, error = "invalid_sid" })
 		return
 	end
 
-	local del_cmd = luci.sys.call("uci -q delete shadowsocksr." .. sid)
-	if del_cmd ~= 0 then
+	local c = require("luci.model.uci").cursor()
+	if c:get("shadowsocksr", sid) ~= "servers" then
+		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "delete failed" })
+		luci.http.write_json({ ret = 0, error = "invalid_sid" })
 		return
 	end
 
-	local ret_cmd = luci.sys.call("uci -q commit shadowsocksr >/dev/null 2>&1")
-	if ret_cmd ~= 0 then
+	if not c:delete("shadowsocksr", sid) or not c:commit("shadowsocksr") then
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
@@ -816,7 +948,8 @@ function act_delete_node()
 end
 
 function add_subscribe_item()
-	local sid = luci.sys.exec("uci add shadowsocksr server_subscribe_item"):gsub("%s+", "")
+	local c = require("luci.model.uci").cursor()
+	local sid = c:add("shadowsocksr", "server_subscribe_item")
 
 	if not sid or sid == "" then
 		luci.http.prepare_content("application/json")
@@ -825,25 +958,9 @@ function add_subscribe_item()
 	end
 
 	local alias = string.format("Subscribe %s", sid:sub(-4))
-
-	-- set enabled
-	local subscribe_enabled = luci.sys.call("uci -q set shadowsocksr." .. sid .. ".enabled=1")
-	if subscribe_enabled ~= 0 then
-		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "set enabled failed" })
-		return
-	end
-
-	-- set alias
-	local subscribe_alias = luci.sys.call("uci -q set shadowsocksr." .. sid .. ".alias='" .. alias .. "'")
-	if subscribe_alias ~= 0 then
-		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "set alias failed" })
-		return
-	end
-
-	local commit_subscribe = luci.sys.call("uci -q commit shadowsocksr >/dev/null 2>&1")
-	if commit_subscribe ~= 0 then
+	c:set("shadowsocksr", sid, "enabled", "1")
+	c:set("shadowsocksr", sid, "alias", alias)
+	if not c:commit("shadowsocksr") then
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
@@ -855,23 +972,22 @@ end
 
 function delete_subscribe_item()
 	local sid = trim(luci.http.formvalue("sid"))
-	if sid == "" then
+	if not is_valid_sid(sid) then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "missing sid" })
+		luci.http.write_json({ ret = 0, error = "invalid_sid" })
 		return
 	end
 
-	local delete_subscribe_set = luci.sys.call("uci -q delete shadowsocksr." .. sid .. " 2>/dev/null")
-	if delete_subscribe_set ~= 0 then
+	local c = require("luci.model.uci").cursor()
+	if c:get("shadowsocksr", sid) ~= "server_subscribe_item" then
+		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "delete failed" })
+		luci.http.write_json({ ret = 0, error = "invalid_sid" })
 		return
 	end
 
-	-- commit
-	local delete_subscribe_cmd = luci.sys.call("uci -q commit shadowsocksr >/dev/null 2>&1")
-	if delete_subscribe_cmd ~= 0 then
+	if not c:delete("shadowsocksr", sid) or not c:commit("shadowsocksr") then
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
@@ -893,15 +1009,16 @@ function toggle_subscribe_item_enabled()
 	end
 
 	-- 参数校验
-	if sid == "" then
+	if not is_valid_sid(sid) then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "missing sid" })
+		luci.http.write_json({ ret = 0, error = "invalid_sid" })
 		return
 	end
 
+	local c = require("luci.model.uci").cursor()
 	-- 检查 sid 对应的 section 类型
-	if uci:get("shadowsocksr", sid) ~= "server_subscribe_item" then
+	if c:get("shadowsocksr", sid) ~= "server_subscribe_item" then
 		luci.http.status(400, "Bad Request")
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "invalid_sid" })
@@ -924,21 +1041,8 @@ function toggle_subscribe_item_enabled()
 		value = value and trim(value) or ""
 	end
 
-	-- 转义 value 中的单引号（避免破坏 uci 命令）
-	local escaped_value = value:gsub("'", "'\\''")
-
-	-- 使用外部 uci 命令设置值
-	local set_cmd = string.format("uci -q set shadowsocksr.%s.%s='%s'", sid, field, escaped_value)
-	local set_ret = luci.sys.call(set_cmd .. " >/dev/null 2>&1")
-	if set_ret ~= 0 then
-		luci.http.prepare_content("application/json")
-		luci.http.write_json({ ret = 0, error = "uci set failed" })
-		return
-	end
-
-	-- 提交更改
-	local ret_cmd = luci.sys.call("uci -q commit shadowsocksr >/dev/null 2>&1")
-	if ret_cmd ~= 0 then
+	c:set("shadowsocksr", sid, field, value)
+	if not c:commit("shadowsocksr") then
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ ret = 0, error = "commit failed" })
 		return
@@ -974,8 +1078,9 @@ function component_set_mirror()
 	local mirror = luci.http.formvalue("mirror") or "direct"
 	local allowed = {
 		direct = true,
-		ghproxy = true,
-		ghproxy_cc = true,
+		["gh-proxy"] = true,
+		["gh-proxy_org"] = true,
+		ghproxy_link = true,
 		ghfast = true,
 		jsdelivr = true
 	}
@@ -984,8 +1089,12 @@ function component_set_mirror()
 		mirror = "direct"
 	end
 
-	uci:set("shadowsocksr", "@global[0]", "component_mirror", mirror)
-	uci:commit("shadowsocksr")
+	local c = require("luci.model.uci").cursor()
+	local gsid = c:get_first("shadowsocksr", "global")
+	if gsid then
+		c:set("shadowsocksr", gsid, "component_mirror", mirror)
+		c:commit("shadowsocksr")
+	end
 
 	luci.http.prepare_content("application/json")
 	luci.http.write_json({ ret = 1, mirror = mirror })
@@ -1122,6 +1231,8 @@ function clash_switch()
 	local name = luci.http.formvalue("name")
 	if not sid or not group or not name then
 		luci.http.status(400, "Bad Request")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({success = false, message = "missing_params"})
 		return
 	end
 	local active_sid = resolve_active_clash_sid(sid)
@@ -1131,7 +1242,7 @@ function clash_switch()
 		luci.http.write_json({success = false, message = "inactive"})
 		return
 	end
-	local body = string.format('{"name":"%s"}', tostring(name):gsub('"', '\\"'))
+	local body = json.stringify({ name = tostring(name) })
 	local path = "/proxies/" .. urlencode(group)
 	local ret = clash_api_request(active_sid, "PUT", path, body)
 	luci.http.prepare_content("application/json")
@@ -1325,26 +1436,29 @@ end
 
 function fetch_certsha256()
 	local function fetch_cert_sha256(host, port, sni, timeout, http3)
-		if not host then return "" end
+		if not is_valid_host(host) then return "" end
 		port = tonumber(port) or 443
-		sni = sni or host
+		if port <= 0 or port > 65535 then return "" end
+		sni = (sni and is_valid_host(sni)) and sni or host
 		timeout = tonumber(timeout) or 5
+		local url_host = is_ipv6_address(host) and ("[" .. host .. "]") or host
+		local connect_target = string.format("%s:%d", url_host, port)
 		local cmd
 		if http3 then
 			cmd = string.format(
-				"timeout %d curl --http3 -k -w '%%{certs}' -o /dev/null https://%s:%d 2>/dev/null " ..
+				"timeout %d curl --http3 -k -w '%%{certs}' -o /dev/null %s 2>/dev/null " ..
 				"| awk 'BEGIN{c=0}/BEGIN CERT/{c++} c==1{print} /END CERT/{if(c==1)exit}' " ..
 				"| openssl x509 -outform der 2>/dev/null " ..
 				"| sha256sum 2>/dev/null",
-				timeout, host, port
+				timeout, luci.util.shellquote("https://" .. connect_target)
 			)
 		else
 			cmd = string.format(
-				"timeout %d openssl s_client -connect %s:%d -servername %s -showcerts </dev/null 2>/dev/null " ..
+				"timeout %d openssl s_client -connect %s -servername %s -showcerts </dev/null 2>/dev/null " ..
 				"| awk 'BEGIN{c=0}/BEGIN CERT/{c++} c==1{print} /END CERT/{if(c==1)exit}' " ..
 				"| openssl x509 -outform der 2>/dev/null " ..
 				"| sha256sum 2>/dev/null",
-				timeout, host, port, sni
+				timeout, luci.util.shellquote(connect_target), luci.util.shellquote(sni)
 			)
 		end
 		local out = trim(luci.sys.exec(cmd))
@@ -1355,23 +1469,29 @@ function fetch_certsha256()
 		return fp:upper()
 	end
 
-	local sid = luci.http.formvalue("sid") or ""
-	local address = (sid ~= "") and uci:get("shadowsocksr", sid, "server") or ""
-	local port_raw = (sid ~= "") and uci:get("shadowsocksr", sid, "server_port") or ""
+	local c = require("luci.model.uci").cursor()
+	local sid = trim(luci.http.formvalue("sid") or "")
+	if not is_valid_sid(sid) or c:get("shadowsocksr", sid) ~= "servers" then
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ code = 0, msg = "Invalid server id" })
+		return
+	end
+	local address = trim(c:get("shadowsocksr", sid, "server") or "")
+	local port_raw = c:get("shadowsocksr", sid, "server_port") or ""
 	local port = tonumber(port_raw) or 0
-	local sni = (id ~= "") and uci:get("shadowsocksr", sid, "tls_host") or ""
-	sni = (sni and sni ~= "") and sni or address
-	local protocol = uci:get("shadowsocksr", id, "v2ray_protocol") or ""
+	local sni = trim(c:get("shadowsocksr", sid, "tls_host") or "")
+	sni = (sni ~= "") and sni or address
+	local protocol = c:get("shadowsocksr", sid, "v2ray_protocol") or ""
 	local h3, timeout = false, 10
 	if protocol == "hysteria2" then
 		h3 = true
-		timeout = 60
+		timeout = 20
 		if port == 0 then
-			local hop = uci:get("shadowsocksr", id, "port_range") or "0"
-			port = tonumber(hop:match("^%s*(%d+)"))
+			local hop = c:get("shadowsocksr", sid, "port_range") or "0"
+			port = tonumber(hop:match("^%s*(%d+)")) or 0
 		end
 	end
-	if address == "" or port == 0 then
+	if not is_valid_host(address) or not port or port <= 0 or port > 65535 then
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ code = 0, msg = "Address or Port is invalid" })
 		return
@@ -1383,33 +1503,41 @@ end
 
 function fetch_certbyname()
 	local function fetch_cert_byname(host, port, sni, timeout)
-		if not host then return "" end
+		if not is_valid_host(host) then return "" end
 		port = tonumber(port) or 443
-		sni = sni or host
+		if port <= 0 or port > 65535 then return "" end
+		sni = (sni and is_valid_host(sni)) and sni or host
 		timeout = tonumber(timeout) or 5
-        
+		local url_host = is_ipv6_address(host) and ("[" .. host .. "]") or host
+		local connect_target = string.format("%s:%d", url_host, port)
+
 		local cmd = string.format(
-			"timeout %d openssl s_client -connect %s:%d -servername %s -showcerts </dev/null 2>/dev/null " ..
+			"timeout %d openssl s_client -connect %s -servername %s -showcerts </dev/null 2>/dev/null " ..
 			"| openssl x509 -noout -subject 2>/dev/null " ..
 			"| awk '{gsub(/^.*=[[:space:]]*/, \"\"); gsub(/,.*$/, \"\"); print}'",
-			timeout, host, port, sni
+			timeout, luci.util.shellquote(connect_target), luci.util.shellquote(sni)
 		)
-        
+
 		local out = trim(luci.sys.exec(cmd))
-        
 		if out == "" then
 			return ""
 		end
 		return out
 	end
 
-	local sid = luci.http.formvalue("sid") or ""
-	local address = (sid ~= "") and uci:get("shadowsocksr", sid, "server") or ""
-	local port_raw = (sid ~= "") and uci:get("shadowsocksr", sid, "server_port") or ""
+	local c = require("luci.model.uci").cursor()
+	local sid = trim(luci.http.formvalue("sid") or "")
+	if not is_valid_sid(sid) or c:get("shadowsocksr", sid) ~= "servers" then
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ code = 0, msg = "Invalid server id" })
+		return
+	end
+	local address = trim(c:get("shadowsocksr", sid, "server") or "")
+	local port_raw = c:get("shadowsocksr", sid, "server_port") or ""
 	local port = tonumber(port_raw) or 0
-	local sni = (id ~= "") and uci:get("shadowsocksr", sid, "tls_host") or ""
-	sni = (sni and sni ~= "") and sni or address
-	if address == "" or port == 0 then
+	local sni = trim(c:get("shadowsocksr", sid, "tls_host") or "")
+	sni = (sni ~= "") and sni or address
+	if not is_valid_host(address) or not port or port <= 0 or port > 65535 then
 		luci.http.prepare_content("application/json")
 		luci.http.write_json({ code = 0, msg = "Address or Port is invalid" })
 		return
@@ -1447,15 +1575,22 @@ function act_ping()
 		reality = uci:get("shadowsocksr", sid, "reality") or reality
 	end
 
-	local is_ip = domain and domain:match("^%d+%.%d+%.%d+%.%d+$")
-	local probe_host = (tls_host ~= "" and tls_host) or (host ~= "" and host) or domain
+	local is_ip = domain and datatypes.ip4addr(domain)
+	local is_ipv6 = domain and is_ipv6_address(domain)
+	if not domain or not is_valid_host(domain) or not port or port <= 0 or port > 65535 then
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ socket = false, ping = 0 })
+		return
+	end
+	local q_domain = luci.util.shellquote(domain)
+	local probe_host = (tls_host ~= "" and is_valid_host(tls_host) and tls_host) or (host ~= "" and is_valid_host(host) and host) or domain
 	local is_reality = (reality == "1" or reality == "true")
 	local prefers_handshake_latency = (type == "v2ray") and not is_reality
 
-	-- 临时放行防火墙逻辑
+	-- 临时放行防火墙逻辑（仅针对合法 IPv4）
 	local use_nft = use_fw4_backend()
 	local iret = false
-	if domain then
+	if is_ip then
 		if use_nft then
 			iret = luci.sys.call("nft add element inet ss_spec ss_spec_wan_ac { " .. domain .. " } 2>/dev/null") == 0
 		else
@@ -1464,19 +1599,17 @@ function act_ping()
 	end
 	-- Hysteria2、TUIC 节点轻量 UDP 端口检测
 	if proto:find("hysteria2") or type:find("hysteria2") or proto:find("tuic") or type:find("tuic") then
-		local udp_cmd = string.format("nping --udp -c 1 -p %d %s 2>/dev/null", port, domain)
+		local udp_cmd = string.format("nping --udp -c 1 -p %d %s 2>/dev/null", port, q_domain)
 		local udp_raw = luci.sys.exec(udp_cmd) or ""
 		local udp_rtt = udp_raw:match("Avg rtt:%s*([0-9.]+)ms")
 		local udp_unreachable = udp_raw:match("[Pp]ort [Uu]nreachable") or udp_raw:match("ICMP")
 		local udp_sent = udp_raw:match("Raw packets sent:%s*1")
 
-		-- UDP 服务通常不会主动回包，未收到应答不等于端口不可用。
-		-- 仅在出现明显的不可达迹象时标记 fail，其余视为轻量可达。
 		e.socket = (udp_unreachable == nil) and (udp_sent ~= nil)
 		e.ping = udp_rtt and normalize_ping_ms(udp_rtt) or nil
 
 		if not e.ping then
-			local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", domain)
+			local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", q_domain)
 			e.ping = normalize_ping_ms(tonumber(luci.sys.exec(icmp_cmd)))
 		end
 		if not e.ping then
@@ -1486,45 +1619,42 @@ function act_ping()
 		-- WebSocket 探测
 		local result = ""
 		local success = false
-		local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", domain)
+		local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", q_domain)
 		e.ping = normalize_ping_ms(tonumber(luci.sys.exec(icmp_cmd)))
-		-- WebSocket 探测 (适用于域名，或带 SNI 的 IP)
 		if not is_ip or probe_host ~= domain then
 			local resolve_arg = ""
 			local final_domain = probe_host
-			if is_ip and probe_host and probe_host ~= "" then
-				-- IP 模式下使用 --resolve 强制指定 SNI，解决 TLS 握手失败
-				resolve_arg = string.format("--resolve '%s:%d:%s' ", probe_host, port, domain)
+			if (is_ip or is_ipv6) and probe_host and probe_host ~= "" then
+				resolve_arg = "--resolve " .. luci.util.shellquote(string.format("%s:%d:%s", probe_host, port, domain)) .. " "
 			end
 			local prefix = (tls == '1') and "https://" or "http://"
-			local address = prefix .. final_domain .. ':' .. port .. wsPath
+			local safe_ws_path = tostring(wsPath or ""):gsub("[\r\n]", "")
+			local url_host = is_ipv6_address(final_domain) and ("[" .. final_domain .. "]") or final_domain
+			local address = prefix .. url_host .. ':' .. tostring(port) .. safe_ws_path
 			local cmd = string.format(
 				"curl --http1.1 -m 2 -ksN -o /dev/null %s" ..
-				"-w 'time_connect=%%{time_connect}\\nhttp_code=%%{http_code}' " ..
+				"-w 'time_connect=%%{time_connect}\\ntime_appconnect=%%{time_appconnect}\\nhttp_code=%%{http_code}' " ..
 				"%s" ..
 				"-H 'Connection: Upgrade' -H 'Upgrade: websocket' " ..
 				"-H 'Sec-WebSocket-Key: SGVsbG8sIHdvcmxkIQ==' " ..
-				"-H 'Sec-WebSocket-Version: 13' '%s'",
+				"-H 'Sec-WebSocket-Version: 13' %s 2>/dev/null",
 				resolve_arg,
 				(probe_host and probe_host ~= "") and ("-H " .. luci.util.shellquote("Host: " .. probe_host) .. " ") or "",
-				address
+				luci.util.shellquote(address)
 			)
 			result = luci.sys.exec(cmd) or ""
 			success = (string.match(result, "http_code=(%d+)") == "101")
 		end
-		-- 如果深度探测失败，或是不支持深测的纯 IP
 		if not success then
-			local socket = nixio.socket("inet", "stream")
+			local socket = nixio.socket(is_ipv6 and "inet6" or "inet", "stream")
 			if socket then
 				socket:setopt("socket", "rcvtimeo", 3)
 				socket:setopt("socket", "sndtimeo", 3)
 				success = socket:connect(domain, port)
 				socket:close()
 			end
-			--luci.sys.exec(string.format("echo 'Node %s (ws) failed deep test, using TCP fallback' >> /tmp/ping.log", domain))
 		end
 		e.socket = success
-		-- 延迟：优先 ping，再 curl，最后 nping tcp-connect
 		if not e.ping then
 			local ping_time = tonumber(string.match(result, "time_connect=(%d+.%d%d%d)"))
 			local appconnect_time = tonumber(string.match(result, "time_appconnect=(%d+.%d%d%d)"))
@@ -1537,8 +1667,7 @@ function act_ping()
 			end
 		end
 	else
-		-- 3. 非 WebSocket 节点的探测逻辑 (TCP / ICMP / UDP)
-		local socket = nixio.socket("inet", "stream")
+		local socket = nixio.socket(is_ipv6 and "inet6" or "inet", "stream")
 		if socket then
 			socket:setopt("socket", "rcvtimeo", 3)
 			socket:setopt("socket", "sndtimeo", 3)
@@ -1550,19 +1679,18 @@ function act_ping()
 			e.ping = detect_tls_handshake_ms(domain, port, "", probe_host, domain, false)
 		end
 
-		-- 延迟：优先真实握手，再 nping tcp-connect -> ping -> nping(udp)
 		if not e.ping then
 			if not is_reality then
 				e.ping = detect_tcp_connect_ms(domain, port)
 			end
 		end
 		if not e.ping then
-			local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", domain)
+			local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", q_domain)
 			e.ping = normalize_ping_ms(tonumber(luci.sys.exec(icmp_cmd)))
 		end
 
 		if not e.ping then
-			local udp_cmd = string.format("nping --udp -c 1 -p %d %s 2>/dev/null | grep -o 'Avg rtt: [0-9.]*ms' | awk '{print $3}' | sed 's/ms//' | head -1", port, domain)
+			local udp_cmd = string.format("nping --udp -c 1 -p %d %s 2>/dev/null | grep -o 'Avg rtt: [0-9.]*ms' | awk '{print $3}' | sed 's/ms//' | head -1", port, q_domain)
 			local udp_res = luci.sys.exec(udp_cmd)
 			if udp_res and udp_res ~= "" then
 				local ping_num = tonumber(udp_res)
@@ -1571,11 +1699,12 @@ function act_ping()
 		end
 
 		if (not e.ping or e.ping == 0) and domain and port > 0 then
+			local url_host = is_ipv6 and ("[" .. domain .. "]") or domain
 			local schemes = { "https", "http" }
 			for _, scheme in ipairs(schemes) do
 				local connect_cmd = string.format(
-					"curl -m 2 -ksS -o /dev/null -w 'time_connect=%%{time_connect}' %s://%s:%d 2>/dev/null",
-					scheme, domain, port
+					"curl -m 2 -ksS -o /dev/null -w 'time_connect=%%{time_connect}' %s 2>/dev/null",
+					luci.util.shellquote(string.format("%s://%s:%d", scheme, url_host, port))
 				)
 				local connect_res = luci.sys.exec(connect_cmd) or ""
 				local connect_time = tonumber(connect_res:match("time_connect=([0-9.]+)"))
@@ -1628,60 +1757,87 @@ function check_status()
 end
 
 function refresh_data()
-	local set = luci.http.formvalue("set")
-	local retstring = loadstring("return " .. luci.sys.exec("/usr/bin/lua /usr/share/shadowsocksr/update.lua " .. set))()
+	local set = trim(luci.http.formvalue("set") or "")
+	local allowed_sets = {
+		ip6_data = true,
+		gfw_data = true,
+		ip_data = true,
+		apple_data = true,
+		ad_data = true
+	}
+	if not allowed_sets[set] then
+		luci.http.status(400, "Bad Request")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ ret = -1, error = "invalid_set" })
+		return
+	end
+	local output = luci.sys.exec("/usr/bin/lua /usr/share/shadowsocksr/update.lua " .. set .. " 2>/dev/null") or ""
+	local ret = tonumber(output:match("ret=([%-0-9]+)")) or -1
+	local retcount = tonumber(output:match("retcount=([0-9%.]+)"))
 	luci.http.prepare_content("application/json")
-	luci.http.write_json(retstring)
+	luci.http.write_json({ ret = ret, retcount = retcount })
 end
 
 function check_port()
 	local retstring = "<br /><br />"
-	local s
-	local server_name = ""
-	local uci = require "luci.model.uci".cursor()
+	local c = require "luci.model.uci".cursor()
 	local use_nft = use_fw4_backend()
 
-	uci:foreach("shadowsocksr", "servers", function(s)
+	c:foreach("shadowsocksr", "servers", function(s)
 		if s.type == "clash" then
-			retstring = retstring .. string.format("<font><b style='color:gray'>[%s] Clash panel node.</b></font><br />", s.alias or s[".name"])
+			retstring = retstring .. string.format("<font><b style='color:gray'>[%s] Clash panel node.</b></font><br />", xml.pcdata(s.alias or s[".name"] or ""))
 			return
 		end
-		if s.alias then
+		local server_name = ""
+		if s.alias and s.alias ~= "" then
 			server_name = s.alias
 		elseif s.server and s.server_port then
-			server_name = s.server .. ":" .. s.server_port
+			server_name = tostring(s.server) .. ":" .. tostring(s.server_port)
+		else
+			server_name = s[".name"] or "unknown"
+		end
+		local safe_name = xml.pcdata(server_name)
+		local host = trim(s.server or "")
+		local port = tonumber(s.server_port)
+		if not is_valid_host(host) or not port or port <= 0 or port > 65535 then
+			retstring = retstring .. string.format("<font><b style='color:red'>[%s] Error.</b></font><br />", safe_name)
+			return
 		end
 
-		-- 临时加入 set
-		local is_ipv6 = is_ipv6_address(s.server)
+		-- 临时加入 set（仅针对合法 IPv4）
+		local is_ipv6 = is_ipv6_address(host)
+		local is_ipv4 = datatypes.ip4addr(host)
 		local iret = false
-		if not is_ipv6 then
+		if is_ipv4 then
 			if use_nft then
-				iret = luci.sys.call("nft add element inet ss_spec ss_spec_wan_ac { " .. s.server .. " } 2>/dev/null") == 0
+				iret = luci.sys.call("nft add element inet ss_spec ss_spec_wan_ac { " .. host .. " } 2>/dev/null") == 0
 			else
-				iret = luci.sys.call("ipset add ss_spec_wan_ac " .. s.server .. " 2>/dev/null") == 0
+				iret = luci.sys.call("ipset add ss_spec_wan_ac " .. host .. " 2>/dev/null") == 0
 			end
 		end
 
 		-- TCP 测试
+		local ret = false
 		local socket = nixio.socket(is_ipv6 and "inet6" or "inet", "stream")
-		socket:setopt("socket", "rcvtimeo", 3)
-		socket:setopt("socket", "sndtimeo", 3)
-		local ret = socket:connect(s.server, s.server_port)
-		socket:close()
+		if socket then
+			socket:setopt("socket", "rcvtimeo", 2)
+			socket:setopt("socket", "sndtimeo", 2)
+			ret = socket:connect(host, port)
+			socket:close()
+		end
 
 		if ret then
-			retstring = retstring .. string.format("<font><b style='color:green'>[%s] OK.</b></font><br />", server_name)
+			retstring = retstring .. string.format("<font><b style='color:green'>[%s] OK.</b></font><br />", safe_name)
 		else
-			retstring = retstring .. string.format("<font><b style='color:red'>[%s] Error.</b></font><br />", server_name)
+			retstring = retstring .. string.format("<font><b style='color:red'>[%s] Error.</b></font><br />", safe_name)
 		end
 
 		-- 删除临时 set
 		if iret then
 			if use_nft then
-				luci.sys.call("nft delete element inet ss_spec ss_spec_wan_ac { " .. s.server .. " } 2>/dev/null")
+				luci.sys.call("nft delete element inet ss_spec ss_spec_wan_ac { " .. host .. " } 2>/dev/null")
 			else
-				luci.sys.call("ipset del ss_spec_wan_ac " .. s.server)
+				luci.sys.call("ipset del ss_spec_wan_ac " .. host .. " 2>/dev/null")
 			end
 		end
 	end)
@@ -1706,26 +1862,45 @@ function act_delete()
 end
 
 function get_log()
-	luci.http.write(luci.sys.exec("[ -f '/var/log/ssrplus.log' ] && cat /var/log/ssrplus.log"))
+	luci.http.prepare_content("text/plain; charset=utf-8")
+	luci.http.write(read_log_tail(131072))
 end
-	
+
 function clear_log()
-	luci.sys.call("echo '' > /var/log/ssrplus.log")
+	nixio.fs.mkdirr("/var/log")
+	nixio.fs.writefile("/var/log/ssrplus.log", "")
+	luci.http.prepare_content("application/json")
+	luci.http.write_json({ ret = 1 })
 end
 
 function create_backup()
-	local backup_files = {
-		"/etc/config/shadowsocksr",
-		"/etc/ssrplus/*"
-	}
 	local date = os.date("%Y-%m-%d-%H-%M-%S")
-	local tar_file = "/tmp/shadowsocksr-" .. date .. "-backup.tar.gz"
+	local filename = "shadowsocksr-" .. date .. "-backup.tar.gz"
+	local tar_file = string.format("/tmp/shadowsocksr-%s-%d-backup.tar.gz", date, nixio.getpid())
 	nixio.fs.remove(tar_file)
-	local cmd = "tar -czf " .. tar_file .. " " .. table.concat(backup_files, " ")
-	luci.sys.call(cmd)
-	luci.http.header("Content-Disposition", "attachment; filename=shadowsocksr-" .. date .. "-backup.tar.gz")
-	luci.http.header("X-Backup-Filename", "shadowsocksr-" .. date .. "-backup.tar.gz")
+
+	local targets = {}
+	if nixio.fs.access("/etc/config/shadowsocksr") then
+		table.insert(targets, "/etc/config/shadowsocksr")
+	end
+	if nixio.fs.access("/etc/ssrplus") then
+		table.insert(targets, "/etc/ssrplus")
+	end
+
+	local cmd = "tar -czf " .. luci.util.shellquote(tar_file) .. " " .. table.concat(targets, " ") .. " >/dev/null 2>&1"
+	local rc = (#targets > 0) and luci.sys.call(cmd) or 1
+	local data = (rc == 0) and nixio.fs.readfile(tar_file) or nil
+	nixio.fs.remove(tar_file)
+
+	if not data then
+		luci.http.status(500, "Internal Server Error")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ error = "backup_failed" })
+		return
+	end
+
+	luci.http.header("Content-Disposition", "attachment; filename=" .. filename)
+	luci.http.header("X-Backup-Filename", filename)
 	luci.http.prepare_content("application/octet-stream")
-	luci.http.write(nixio.fs.readfile(tar_file))
-	nixio.fs.remove(tar_file)
+	luci.http.write(data)
 end

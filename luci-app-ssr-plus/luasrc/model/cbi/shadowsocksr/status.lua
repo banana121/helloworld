@@ -14,6 +14,7 @@ local tunnel_run = 0
 local gfw_count = 0
 local ad_count = 0
 local ip_count = 0
+local apple_count = 0
 local Process_list = luci.sys.exec("busybox ps -w 2>/dev/null || busybox ps")
 local uci = require "luci.model.uci".cursor()
 local global_server = uci:get_first("shadowsocksr", "global", "global_server", "nil")
@@ -35,28 +36,30 @@ if not nixio.fs.access(kcp_file) then
 	kcptun_version = translate("Not exist")
 else
 	if not nixio.fs.access(kcp_file, "rwx", "rx", "rx") then
-		nixio.fs.chmod(kcp_file, 755)
+		nixio.fs.chmod(kcp_file, "rwxr-xr-x")
 	end
-	kcptun_version = "<b>" ..luci.sys.exec(kcp_file .. " -v | awk '{printf $3}'") .. "</b>"
-	if not kcptun_version or kcptun_version == "" then
+	local kcp_ver = (luci.sys.exec(kcp_file .. " -v 2>/dev/null | awk '{printf $3}'") or ""):gsub("%s+", "")
+	if kcp_ver ~= "" then
+		kcptun_version = "<b>" .. kcp_ver .. "</b>"
+	else
 		kcptun_version = translate("Unknown")
 	end
 end
 
 if nixio.fs.access("/etc/ssrplus/gfw_list.conf") then
-	gfw_count = tonumber(luci.sys.exec("cat /etc/ssrplus/gfw_list.conf | wc -l")) / 2
+	gfw_count = (tonumber(luci.sys.exec("wc -l < /etc/ssrplus/gfw_list.conf 2>/dev/null")) or 0) / 2
 end
 
 if nixio.fs.access("/etc/ssrplus/ad.conf") then
-	ad_count = tonumber(luci.sys.exec("cat /etc/ssrplus/ad.conf | wc -l"))
+	ad_count = tonumber(luci.sys.exec("wc -l < /etc/ssrplus/ad.conf 2>/dev/null")) or 0
 end
 
 if nixio.fs.access("/etc/ssrplus/china_ssr.txt") then
-	ip_count = tonumber(luci.sys.exec("cat /etc/ssrplus/china_ssr.txt | wc -l"))
+	ip_count = tonumber(luci.sys.exec("wc -l < /etc/ssrplus/china_ssr.txt 2>/dev/null")) or 0
 end
 
 if nixio.fs.access("/etc/ssrplus/applechina.conf") then
-	apple_count = tonumber(luci.sys.exec("cat /etc/ssrplus/applechina.conf | wc -l"))
+	apple_count = tonumber(luci.sys.exec("wc -l < /etc/ssrplus/applechina.conf 2>/dev/null")) or 0
 end
 
 if Process_list:find("udp.only.ssr.reudp") then
