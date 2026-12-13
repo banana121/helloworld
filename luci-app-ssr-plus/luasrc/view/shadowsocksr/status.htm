@@ -1,18 +1,57 @@
 <script type="text/javascript">//<![CDATA[
-XHR.poll(3, '<%=url([[admin]], [[services]], [[shadowsocksr]], [[run]])%>', null,
-	function(x, data) {
+(function() {
+	var inFlight = false;
+	var pollTimer = null;
+
+	function renderStatus(running, text) {
 		var tb = document.getElementById('shadowsocksr_status');
-		if (data && tb) {
-			if (data.running) {
-				var text = data.status_text || '<%:RUNNING%>';
-				var links = '<em><b style=color:green>ShadowsocksR Plus+ ' + text + '</b></em>';
-				tb.innerHTML = links;
-			} else {
-				tb.innerHTML = '<em><b style=color:red>ShadowsocksR Plus+ <%:NOT RUNNING%></b></em>';
-			}
-		}
+		if (!tb) return;
+		tb.textContent = '';
+		var em = document.createElement('em');
+		var b = document.createElement('b');
+		b.style.color = running ? 'green' : 'red';
+		b.textContent = 'ShadowsocksR Plus+ ' + text;
+		em.appendChild(b);
+		tb.appendChild(em);
 	}
-);
+
+	function pollStatus() {
+		if (inFlight) return;
+		inFlight = true;
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', '<%=url([[admin]], [[services]], [[shadowsocksr]], [[run]])%>?_t=' + Date.now(), true);
+		xhr.withCredentials = true;
+		xhr.timeout = 8000;
+		xhr.onload = function() {
+			inFlight = false;
+			if (xhr.status >= 200 && xhr.status < 300) {
+				try {
+					var data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+					if (data) {
+						if (data.running) {
+							renderStatus(true, data.status_text || '<%:RUNNING%>');
+						} else {
+							renderStatus(false, '<%:NOT RUNNING%>');
+						}
+					}
+				} catch (e) {}
+			}
+		};
+		xhr.onerror = xhr.ontimeout = xhr.onabort = function() {
+			inFlight = false;
+		};
+		try { xhr.send(null); } catch (e) { inFlight = false; }
+	}
+
+	pollStatus();
+	pollTimer = window.setInterval(pollStatus, 3000);
+	window.addEventListener('pagehide', function() {
+		if (pollTimer) {
+			window.clearInterval(pollTimer);
+			pollTimer = null;
+		}
+	});
+})();
 //]]>
 </script>
 <style>.mar-10 {margin-left: 50px; margin-right: 10px;}</style>
