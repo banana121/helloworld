@@ -90,6 +90,7 @@ ipv6_policy_rules() {
 		add rule inet ss_spec $chain ip6 daddr @local6 return
 		add rule inet ss_spec $chain ip6 daddr @servers6 return
 		add rule inet ss_spec $chain ip6 daddr @blacklist6 goto $target
+		add rule inet ss_spec $chain ip6 daddr @blacklist_domain6 goto $target
 		add rule inet ss_spec $chain ip6 daddr @whitelist6 return
 		add rule inet ss_spec $chain ip6 daddr @whitelist_domain6 return
 		add rule inet ss_spec $chain ip6 saddr @fplan6 goto $target
@@ -120,7 +121,9 @@ ipv6_lan_hook() {
 		echo "add rule inet ss_spec $chain meta nfproto ipv6 meta l4proto $proto $match jump $target"
 	else
 		for name in $Interface; do
-			ifname=$(uci -P /var/state -q get "network.$name.ifname")
+			ifname=""
+			command -v get_real_ifname >/dev/null 2>&1 && ifname=$(get_real_ifname "$name")
+			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.ifname")
 			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.device")
 			[ -n "$ifname" ] || continue
 			echo "add rule inet ss_spec $chain iifname \"$ifname\" meta nfproto ipv6 meta l4proto $proto $match jump $target"
@@ -133,16 +136,20 @@ ipv6_rules_generate() {
 	for setname in china6 whitelist6 blacklist6 fplan6 bplan6 gmlan6 lan_ac6 servers6; do
 		echo "add set inet ss_spec $setname { type ipv6_addr; flags interval; auto-merge; }"
 	done
-	for setname in gfwlist6 whitelist_domain6; do
+	for setname in gfwlist6 whitelist_domain6 blacklist_domain6; do
 		echo "add set inet ss_spec $setname { type ipv6_addr; }"
 	done
 	cat <<-'RULES'
 		add set inet ss_spec local6 { type ipv6_addr; flags interval; auto-merge; elements = { ::/128, ::1/128, ::ffff:0:0/96, 64:ff9b:1::/48, 100::/64, 2001:db8::/32, fc00::/7, fe80::/10, ff00::/8 }; }
 	RULES
 	if [ -s /etc/ssrplus/china6_ssr.txt ]; then
-		echo 'add element inet ss_spec china6 {'
-		sed -e 's/#.*//' -e '/^[[:space:]]*$/d' -e 's/$/,/' /etc/ssrplus/china6_ssr.txt
-		echo '}'
+		local china6_elems
+		china6_elems=$(sed -e 's/\r//g' -e 's/#.*//' -e '/^[[:space:]]*$/d' -e 's/$/,/' /etc/ssrplus/china6_ssr.txt)
+		if [ -n "$china6_elems" ]; then
+			echo 'add element inet ss_spec china6 {'
+			printf '%s\n' "$china6_elems"
+			echo '}'
+		fi
 	fi
 	ipv6_set_elements whitelist6 $WAN_BP_IP
 	ipv6_set_elements blacklist6 $WAN_FW_IP

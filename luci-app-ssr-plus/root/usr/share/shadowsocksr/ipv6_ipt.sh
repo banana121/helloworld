@@ -143,7 +143,9 @@ ipv6_lan_hook() {
 		ipv6_ipt_add "$table" "$chain" -p "$proto" $match -j "$target" || return 1
 	else
 		for name in $Interface; do
-			ifname=$(uci -P /var/state -q get "network.$name.ifname" 2>/dev/null)
+			ifname=""
+			command -v get_real_ifname >/dev/null 2>&1 && ifname=$(get_real_ifname "$name")
+			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.ifname" 2>/dev/null)
 			[ -n "$ifname" ] || ifname=$(uci -P /var/state -q get "network.$name.device" 2>/dev/null)
 			[ -n "$ifname" ] || continue
 			ipv6_ipt_add "$table" "$chain" ${ifname:+-i "$ifname"} -p "$proto" $match -j "$target" || return 1

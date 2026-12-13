@@ -82,9 +82,14 @@ process_list_file() {
 	done
 }
 
-mkdir -p $TMP_DNSMASQ_PATH
-CLEAN_DIR="$TMP_DNSMASQ_PATH/idn-clean"
+[ -n "$TMP_DNSMASQ_PATH" ] || {
+	echolog "gfw2ipset: ERROR TMP_DNSMASQ_PATH is empty"
+	exit 1
+}
+mkdir -p "$TMP_DNSMASQ_PATH"
+CLEAN_DIR="/tmp/ssrplus-gfw2ipset.$$"
 mkdir -p "$CLEAN_DIR"
+trap 'rm -rf "$CLEAN_DIR"' EXIT INT TERM
 
 # ============================================================
 # 预生成所有 list 的 punycode 版本（放在 /tmp，避开只读 fs）
@@ -103,7 +108,14 @@ run_mode=$(normalize_run_mode)
 
 # nftset 名称（nftables 后端使用）
 gfw_set="4#inet#ss_spec#gfwlist"
-black_set="4#inet#ss_spec#blacklist"
+if [ "$nft_support" = "1" ] && nft list set ip ss_spec_mangle gfwlist >/dev/null 2>&1; then
+	gfw_set="$gfw_set,4#ip#ss_spec_mangle#gfwlist"
+fi
+if [ "$nft_support" = "1" ] && nft list set inet ss_spec blacklist_domain >/dev/null 2>&1; then
+	black_set="4#inet#ss_spec#blacklist_domain"
+else
+	black_set="4#inet#ss_spec#blacklist"
+fi
 white_set="4#inet#ss_spec#whitelist_domain"
 
 # ipset 名称（iptables 后端使用）
@@ -118,8 +130,11 @@ if ipv6_enabled; then
 	if [ "$nft_support" = "1" ]; then
 		nft list set inet ss_spec gfwlist6 >/dev/null 2>&1 && \
 			gfw_set="$gfw_set,6#inet#ss_spec#gfwlist6"
-		nft list set inet ss_spec blacklist6 >/dev/null 2>&1 && \
+		if nft list set inet ss_spec blacklist_domain6 >/dev/null 2>&1; then
+			black_set="$black_set,6#inet#ss_spec#blacklist_domain6"
+		elif nft list set inet ss_spec blacklist6 >/dev/null 2>&1; then
 			black_set="$black_set,6#inet#ss_spec#blacklist6"
+		fi
 		nft list set inet ss_spec whitelist_domain6 >/dev/null 2>&1 && \
 			white_set="$white_set,6#inet#ss_spec#whitelist_domain6"
 	elif [ "$nft_support" = "0" ] && [ "$HAS_IPT6" = "1" ]; then
@@ -132,8 +147,8 @@ if ipv6_enabled; then
 	fi
 fi
 
-cp -rf /etc/ssrplus/gfw_list.conf $TMP_DNSMASQ_PATH/
-cp -rf /etc/ssrplus/gfw_base.conf $TMP_DNSMASQ_PATH/
+cp -rf /etc/ssrplus/gfw_list.conf "$TMP_DNSMASQ_PATH/"
+cp -rf /etc/ssrplus/gfw_base.conf "$TMP_DNSMASQ_PATH/"
 
 for conf_file in gfw_base.conf gfw_list.conf; do
 	conf="$TMP_DNSMASQ_PATH/$conf_file"
@@ -161,7 +176,7 @@ filter_gfw_by_list() {
 	[ -s "$list" ] || return 0
 	for target_file in "$TMP_DNSMASQ_PATH/gfw_list.conf" "$TMP_DNSMASQ_PATH/gfw_base.conf"; do
 		[ -f "$target_file" ] || continue
-		tmp_file="${target_file}.tmp"
+		tmp_file="$CLEAN_DIR/$(basename "$target_file").tmp"
 		awk -v list="$list" '
 		BEGIN {
 			while ((getline line < list) > 0) {
@@ -204,8 +219,8 @@ if [ "$nft_support" = "1" ]; then
 	sed -e "s/.*/server=\/&\/127.0.0.1#$dns_port\nnftset=\/&\/$black_set/" "$blacklist_clean" > "$TMP_DNSMASQ_PATH/blacklist_forward.conf"
 	sed -e "s/.*/nftset=\/&\/$white_set/" "$whitelist_clean" > "$TMP_DNSMASQ_PATH/whitelist_forward.conf"
 elif [ "$nft_support" = "0" ]; then
-	sed -e "s/.*/server=\/&\/127.0.0.1#$dns_port\nipset=\/&\/blacklist/" "$blacklist_clean" > "$TMP_DNSMASQ_PATH/blacklist_forward.conf"
-	sed -e "s/.*/ipset=\/&\/whitelist/" "$whitelist_clean" > "$TMP_DNSMASQ_PATH/whitelist_forward.conf"
+	sed -e "s/.*/server=\/&\/127.0.0.1#$dns_port\nipset=\/&\/$black_ipt_set/" "$blacklist_clean" > "$TMP_DNSMASQ_PATH/blacklist_forward.conf"
+	sed -e "s/.*/ipset=\/&\/$white_ipt_set/" "$whitelist_clean" > "$TMP_DNSMASQ_PATH/whitelist_forward.conf"
 fi
 
 sed -e "s/.*/address=\/&\//" "$denylist_clean" > "$TMP_DNSMASQ_PATH/denylist.conf"
@@ -213,12 +228,12 @@ sed -e "s/.*/address=\/&\//" "$denylist_clean" > "$TMP_DNSMASQ_PATH/denylist.con
 # ============================================================
 # ad.conf 过滤
 # ============================================================
-if [ "$(uci_get_by_type global adblock 0)" == "1" ]; then
+if [ "$(uci_get_by_type global adblock 0)" = "1" ]; then
 	cp -f /etc/ssrplus/ad.conf "$TMP_DNSMASQ_PATH/"
 	if [ -f "$TMP_DNSMASQ_PATH/ad.conf" ]; then
 		for list in "$blacklist_clean" "$whitelist_clean" "$denylist_clean"; do
 			[ -s "$list" ] || continue
-			tmp_file="$TMP_DNSMASQ_PATH/ad.conf.tmp"
+			tmp_file="$CLEAN_DIR/ad.conf.tmp"
 			awk -v list="$list" '
 			BEGIN {
 				while ((getline line < list) > 0) {
@@ -233,13 +248,7 @@ if [ "$(uci_get_by_type global adblock 0)" == "1" ]; then
 			}
 			{
 				keep = 1
-				# 精确匹配 server=/domain/
-				if ($0 ~ /^server=\//) {
-					split($0, m, "/")
-					if (m[2] in domain) keep = 0
-				}
-				# 精确匹配 ipset=/domain/
-				if ($0 ~ /^(ipset|nftset)=\//) {
+				if ($0 ~ /^(server|ipset|nftset|address)=\//) {
 					split($0, m, "/")
 					if (m[2] in domain) keep = 0
 				}
