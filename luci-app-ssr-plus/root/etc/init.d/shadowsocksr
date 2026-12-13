@@ -1314,8 +1314,8 @@ add_dns_into_ipset() {
 		return 0
 	fi
 	case "$1" in
-	gfw) ipset add gfwlist "${2%:*}" 2>/dev/null ;;
-	*) ipset add ss_spec_wan_ac "${2%:*}" nomatch 2>/dev/null ;;
+	gfw) ipset add gfwlist "${2%:*}" -exist 2>/dev/null ;;
+	*) ipset add ss_spec_wan_ac "${2%:*}" nomatch -exist 2>/dev/null ;;
 	esac
 }
 
@@ -2950,17 +2950,20 @@ start_server() {
 			EOF
 		elif [ "$USE_TABLES" = "iptables" ]; then
 			# iptables / fw3
+			local ipt_bin="iptables"
+			command -v iptables >/dev/null 2>&1 || ipt_bin="iptables-legacy"
 			extract_rules() {
 				echo "*filter"
-				iptables-save -t filter | grep SSR-SERVER-RULE | sed -e "s/^-A INPUT/-I INPUT/"
+				"${ipt_bin}-save" -t filter | grep SSR-SERVER-RULE | sed -e "s/^-A INPUT/-I INPUT/"
 				echo 'COMMIT'
 			}
 			cat <<-EOF >>"$FWI"
-				iptables-save -c | grep -v "SSR-SERVER" | iptables-restore -c
-				iptables-restore -n <<-EOT
+				"${ipt_bin}-save" -c | grep -v "SSR-SERVER" | "${ipt_bin}-restore" -w -c
+				"${ipt_bin}-restore" -w -n <<-EOT
 				$(extract_rules)
 				EOT
 			EOF
+			chmod +x "$FWI"
 		fi
 	}
 
@@ -3169,12 +3172,15 @@ start() {
 		if [ "$USE_TABLES" = "nftables" ]; then
 			/usr/bin/ssr-rules -P >/dev/null 2>&1
 		fi
-		# Restore ipsets after rules creation
+		# Restore dynamic DNS ipsets after rules creation (never overwrite static china/blacklist/whitelist CIDR sets)
 		if [ "$USE_TABLES" = "iptables" ]; then
-			for setname in gfwlist china blacklist whitelist; do
-				[ "$setname" = "gfwlist" ] && [ "$run_mode" != "gfw" ] && continue
+			local restore_sets="gfwlist blacklist_domain whitelist_domain"
+			ipv6_enabled && restore_sets="$restore_sets gfwlist6 blacklist_domain6 whitelist_domain6"
+			for setname in $restore_sets; do
+				[ "$setname" = "gfwlist" -o "$setname" = "gfwlist6" ] && [ "$run_mode" != "gfw" ] && continue
 				if [ -f "/tmp/ssrplus_save/${setname}.save" ]; then
 					ipset restore -! < "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
+					rm -f "/tmp/ssrplus_save/${setname}.save"
 				fi
 			done
 		fi
@@ -3258,16 +3264,24 @@ stop() {
 	unlock
 	set_lock || return 1
 	check_run_environment
-	# Save ipsets before stopping to persist transparent proxy state
+	# Save dynamic DNS ipsets before stopping to preserve DNS-populated entries across restart
 	if [ "$USE_TABLES" = "iptables" ]; then
 		mkdir -p /tmp/ssrplus_save
-		run_mode="$(uci_get_by_type global run_mode)"
+		run_mode="$(normalize_run_mode)"
 		if [ "$run_mode" = "gfw" ]; then
-			ipset save gfwlist > /tmp/ssrplus_save/gfwlist.save 2>/dev/null
+			ipset list gfwlist >/dev/null 2>&1 && ipset save gfwlist > /tmp/ssrplus_save/gfwlist.save 2>/dev/null
+			if ipv6_enabled && ipset list gfwlist6 >/dev/null 2>&1; then
+				ipset save gfwlist6 > /tmp/ssrplus_save/gfwlist6.save 2>/dev/null
+			fi
 		fi
-		for setname in china blacklist whitelist; do
-			ipset save "$setname" > "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
+		for setname in blacklist_domain whitelist_domain; do
+			ipset list "$setname" >/dev/null 2>&1 && ipset save "$setname" > "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
 		done
+		if ipv6_enabled; then
+			for setname in blacklist_domain6 whitelist_domain6; do
+				ipset list "$setname" >/dev/null 2>&1 && ipset save "$setname" > "/tmp/ssrplus_save/${setname}.save" 2>/dev/null
+			done
+		fi
 	fi
 	if [ "$USE_TABLES" = "nftables" ]; then
 		/usr/bin/ssr-rules -K
@@ -3308,7 +3322,9 @@ stop() {
 		fi
 	elif [ "$USE_TABLES" = "iptables" ]; then
 		# iptables / fw3
-		srulecount=$(iptables -L | grep -c SSR-SERVER-RULE)
+		local ipt_bin="iptables"
+		command -v iptables >/dev/null 2>&1 || ipt_bin="iptables-legacy"
+		srulecount=$("$ipt_bin" -w -L INPUT -n 2>/dev/null | grep -c SSR-SERVER-RULE)
 	fi
 
 	if [ "$srulecount" -gt 0 ]; then
@@ -3326,11 +3342,13 @@ stop() {
 			fi
 		elif [ "$USE_TABLES" = "iptables" ]; then
 			# iptables / fw3
-			if iptables-save -t filter | grep -q "SSR-SERVER-RULE"; then
+			local ipt_bin="iptables"
+			command -v iptables >/dev/null 2>&1 || ipt_bin="iptables-legacy"
+			if "${ipt_bin}-save" -t filter 2>/dev/null | grep -q "SSR-SERVER-RULE"; then
 				logger -t ssr-rules "Flushing and deleting SSR-SERVER-RULE chain (iptables)"
-				iptables -F SSR-SERVER-RULE 2>/dev/null || true
-				iptables -t filter -D INPUT -j SSR-SERVER-RULE 2>/dev/null || true
-				iptables -X SSR-SERVER-RULE 2>/dev/null || true
+				while "$ipt_bin" -w -t filter -D INPUT -j SSR-SERVER-RULE 2>/dev/null; do :; done
+				"$ipt_bin" -w -F SSR-SERVER-RULE 2>/dev/null || true
+				"$ipt_bin" -w -X SSR-SERVER-RULE 2>/dev/null || true
 			fi
 		fi
 	fi
@@ -3366,7 +3384,7 @@ stop() {
 reset() {
 	stop
 	set_lock || return 1
-	rm -rf /etc/config/shadowsocksr "$LOG_FILE"
+	rm -rf /etc/config/shadowsocksr "$LOG_FILE" /tmp/ssrplus_save
 	[ -f "/etc/ssrplus/xhttp_address.txt" ] && rm -f /etc/ssrplus/xhttp_address.txt
 	touch /etc/config/shadowsocksr "$LOG_FILE"
 	cp /usr/share/shadowsocksr/shadowsocksr.config /etc/config/shadowsocksr

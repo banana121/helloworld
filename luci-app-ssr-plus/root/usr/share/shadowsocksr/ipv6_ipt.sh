@@ -2,7 +2,13 @@
 # IPv6 iptables rules, sourced by ssr-rules.
 # DNS sets are shared by TCP and UDP.
 
-IP6TABLES="${IP6TABLES:-ip6tables}"
+if [ -z "$IP6TABLES" ]; then
+	if command -v ip6tables >/dev/null 2>&1; then
+		IP6TABLES="ip6tables"
+	else
+		IP6TABLES="ip6tables-legacy"
+	fi
+fi
 IP6TABLES_SAVE="${IP6TABLES_SAVE:-${IP6TABLES}-save}"
 IP6TABLES_RESTORE="${IP6TABLES_RESTORE:-${IP6TABLES}-restore}"
 # ASCII code for SSRP.Use whatever,just not the same.
@@ -67,7 +73,7 @@ ipv6_sets_create() {
 	done
 
 	# nftables sets without interval flag -> hash:ip.
-	for setname in gfwlist6 whitelist_domain6; do
+	for setname in gfwlist6 whitelist_domain6 blacklist_domain6; do
 		ipset create "$setname" hash:ip family inet6 -exist || return 1
 		ipset flush "$setname" || return 1
 	done
@@ -89,8 +95,9 @@ ipv6_policy_rules() {
 	ipv6_ipt_add "$table" "$chain" -m set --match-set local6 dst -j RETURN || return 1
 	# ip6 daddr @servers6 return
 	ipv6_ipt_add "$table" "$chain" -m set --match-set servers6 dst -j RETURN || return 1
-	# ip6 daddr @blacklist6 goto target
+	# ip6 daddr @blacklist6 / @blacklist_domain6 goto target
 	ipv6_ipt_add "$table" "$chain" -m set --match-set blacklist6 dst -g "$target" || return 1
+	ipv6_ipt_add "$table" "$chain" -m set --match-set blacklist_domain6 dst -g "$target" || return 1
 	# ip6 daddr @whitelist6 return
 	ipv6_ipt_add "$table" "$chain" -m set --match-set whitelist6 dst -j RETURN || return 1
 	# ip6 daddr @whitelist_domain6 return
@@ -216,7 +223,7 @@ ipv6_rules_generate() {
 
 	# Original PROXY_PORTS format:
 	# -m multiport --dports 80,443,1000:2000
-	ports=${PROXY_PORTS#-m multiport --dports }
+	ports=$(printf '%s' "$PROXY_PORTS" | sed 's/^[[:space:]]*-m multiport --dports[[:space:]]*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
 
 	# Create custom chains.
 	ipv6_ipt_chain nat SS_SPEC6_PREROUTING || return 1
@@ -360,7 +367,7 @@ ipv6_rules_cleanup() {
 
 	for setname in \
 		china6 whitelist6 blacklist6 fplan6 bplan6 gmlan6 lan_ac6 servers6 local6 \
-		gfwlist6 whitelist_domain6; do
+		gfwlist6 whitelist_domain6 blacklist_domain6; do
 		ipset -F "$setname" 2>/dev/null
 		ipset -X "$setname" 2>/dev/null
 	done
@@ -383,7 +390,7 @@ ipv6_gen_include() {
 	}
 
 	cat <<-EOF >>"$FWI"
-		"$IP6TABLES_SAVE" -c | grep -v 'SS_SPEC6_' | "$IP6TABLES_RESTORE" -c
+		"$IP6TABLES_SAVE" -c | grep -v 'SS_SPEC6_' | "$IP6TABLES_RESTORE" -w -c
 		"$IP6TABLES_RESTORE" -w -n <<-EOT
 		$(extract_rules nat)
 		$(extract_rules mangle)

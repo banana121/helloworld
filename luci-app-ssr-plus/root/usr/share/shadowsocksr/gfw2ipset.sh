@@ -120,8 +120,16 @@ white_set="4#inet#ss_spec#whitelist_domain"
 
 # ipset 名称（iptables 后端使用）
 gfw_ipt_set="gfwlist"
-black_ipt_set="blacklist"
-white_ipt_set="whitelist"
+if [ "$nft_support" = "0" ] && ipset list blacklist_domain >/dev/null 2>&1; then
+	black_ipt_set="blacklist_domain"
+else
+	black_ipt_set="blacklist"
+fi
+if [ "$nft_support" = "0" ] && ipset list whitelist_domain >/dev/null 2>&1; then
+	white_ipt_set="whitelist_domain"
+else
+	white_ipt_set="whitelist"
+fi
 
 # 仅在 IPv6 代理启用且对应集合实际存在时，才追加 IPv6 目标。
 # 集合由 ssr-rules 在服务启动阶段创建；若 gfw2ipset.sh 被独立调用
@@ -140,10 +148,16 @@ if ipv6_enabled; then
 	elif [ "$nft_support" = "0" ] && [ "$HAS_IPT6" = "1" ]; then
 		ipset list gfwlist6 >/dev/null 2>&1 && \
 			gfw_ipt_set="$gfw_ipt_set,gfwlist6"
-		ipset list blacklist6 >/dev/null 2>&1 && \
+		if ipset list blacklist_domain6 >/dev/null 2>&1; then
+			black_ipt_set="$black_ipt_set,blacklist_domain6"
+		elif ipset list blacklist6 >/dev/null 2>&1; then
 			black_ipt_set="$black_ipt_set,blacklist6"
-		ipset list whitelist6 >/dev/null 2>&1 && \
+		fi
+		if ipset list whitelist_domain6 >/dev/null 2>&1; then
+			white_ipt_set="$white_ipt_set,whitelist_domain6"
+		elif ipset list whitelist6 >/dev/null 2>&1; then
 			white_ipt_set="$white_ipt_set,whitelist6"
+		fi
 	fi
 fi
 

@@ -21,8 +21,15 @@ detect_firewall() {
 			;;
 		iptables)
 			USE_NFT=0
-			IPT="iptables -t nat"        # alias of iptables TCP
-			ipt="iptables -t mangle"     # alias of iptables UDP
+			if command -v iptables >/dev/null 2>&1; then
+				IPT_BIN="iptables"
+			else
+				IPT_BIN="iptables-legacy"
+			fi
+			IPT_SAVE="${IPT_BIN}-save"
+			IPT_RESTORE="${IPT_BIN}-restore"
+			IPT="$IPT_BIN -w -t nat"        # alias of iptables TCP
+			ipt="$IPT_BIN -w -t mangle"     # alias of iptables UDP
 			. $IPKG_INSTROOT/usr/share/shadowsocksr/ipv6_ipt.sh
 			;;
 		*)
@@ -341,29 +348,42 @@ flush_nftables() {
 
 flush_iptables_legacy() {
 	flush_iptables() {
-		local ipt="iptables -t $1"
-		local DAT=$(iptables-save -t $1)
-		eval $(echo "$DAT" | grep "$TAG" | sed -e 's/^-A/$ipt -D/' -e 's/$/;/')
-		for chain in $(echo "$DAT" | awk '/^:SS_SPEC/{print $1}'); do
-			$ipt -F ${chain:1} 2>/dev/null && $ipt -X ${chain:1}
+		local table="$1"
+		local ipt_cmd="$IPT_BIN -w -t $table"
+		local DAT chains chain line
+		DAT=$($IPT_SAVE -t "$table" 2>/dev/null) || return 0
+		# Delete built-in chain jump/drop rules tagged with $TAG
+		printf '%s\n' "$DAT" | grep -F -- "$TAG" | while IFS= read -r line; do
+			case "$line" in
+			-A\ *)
+				# shellcheck disable=SC2086
+				eval "$ipt_cmd -D ${line#-A }" 2>/dev/null || true
+				;;
+			esac
+		done
+		chains=$(printf '%s\n' "$DAT" | awk '/^:SS_SPEC/{print substr($1,2)}')
+		# Flush all custom chains first so cross-chain references do not block deletion
+		for chain in $chains; do
+			$ipt_cmd -F "$chain" 2>/dev/null || true
+		done
+		for chain in $chains; do
+			$ipt_cmd -X "$chain" 2>/dev/null || true
 		done
 	}
 	flush_iptables nat
 	flush_iptables mangle
-	if ip rule show | grep -Eq "fwmark ${FWMARK}.*lookup 999"; then
-		ip rule del fwmark ${FWMARK} table 999 2>/dev/null
-	fi
-	if ip route show table 999 | grep -Eq "^local.*dev lo"; then
+	while ip rule del fwmark "${FWMARK}" table 999 2>/dev/null; do :; done
+	if ip route show table 999 2>/dev/null | grep -Eq "^local.*dev lo"; then
 		ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
 	fi
 	for setname in ss_spec_lan_ac ss_spec_wan_ac ssr_gen_router \
-			china fplan bplan gmlan whitelist blacklist gfwlist music; do
+			china fplan bplan gmlan whitelist whitelist_domain blacklist blacklist_domain gfwlist music; do
 		ipset -F "$setname" 2>/dev/null
 		ipset -X "$setname" 2>/dev/null
 	done
 	command -v ipv6_rules_cleanup >/dev/null 2>&1 && ipv6_rules_cleanup
 	command -v ipv6_policy_cleanup >/dev/null 2>&1 && ipv6_policy_cleanup
-	[ -n "$FWI" ] && echo '#!/bin/sh' >$FWI
+	[ -n "$FWI" ] && echo '#!/bin/sh' >"$FWI"
 	return 0
 }
 
@@ -447,7 +467,11 @@ ipset_nft() {
 	# BASIC RULES (exceptions first) — TCP
 	$NFT add rule inet ss_spec ss_spec_wan_ac meta mark 255 return 2>/dev/null
 	$NFT add rule inet ss_spec ss_spec_wan_ac meta l4proto tcp tcp dport 53 ip daddr 127.0.0.0/8 return
-	[ -n "$server" ] && $NFT add rule inet ss_spec ss_spec_wan_ac meta l4proto tcp tcp dport != 53 ip daddr "$server" return
+	case "$server" in
+	*.*.*.*)
+		$NFT add rule inet ss_spec ss_spec_wan_ac meta l4proto tcp tcp dport != 53 ip daddr "$server" return
+		;;
+	esac
 
 	# Access control: blacklist -> whitelist -> fplan/bplan — TCP
 	$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @blacklist jump ss_spec_wan_fw
@@ -500,23 +524,77 @@ ipset_nft() {
 	return $?
 }
 
+ipset_add_ipv4_list() {
+	local setname="$1"
+	shift
+	local ip
+	for ip in "$@"; do
+		case "$ip" in
+		''|*:*|\#*) continue ;;
+		*) ipset add "$setname" "$ip" -exist >/dev/null 2>&1 ;;
+		esac
+	done
+}
+
 ipset_iptables() {
+	# Ensure china ipset exists even if china_ssr.txt is missing/empty
+	ipset create china hash:net -exist 2>/dev/null || return 1
 	[ -f "$IGNORE_LIST" ] && /usr/share/shadowsocksr/chinaipset.sh "$IGNORE_LIST"
+
+	for setname in gmlan fplan bplan whitelist blacklist; do
+		ipset create "$setname" hash:net -exist 2>/dev/null || return 1
+		ipset flush "$setname" 2>/dev/null
+	done
+	for setname in whitelist_domain blacklist_domain; do
+		ipset create "$setname" hash:ip -exist 2>/dev/null || return 1
+		ipset flush "$setname" 2>/dev/null
+	done
+
+	ipset_add_ipv4_list gmlan $LAN_GM_IP
+	ipset_add_ipv4_list fplan $LAN_FP_IP
+	ipset_add_ipv4_list bplan $LAN_BP_IP
+	ipset_add_ipv4_list whitelist $WAN_BP_IP
+	ipset_add_ipv4_list blacklist $WAN_FW_IP
+
+	if [ -s "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
+		while IFS= read -r ip || [ -n "$ip" ]; do
+			ip=$(printf '%s' "$ip" | tr -d '\r' | sed 's/#.*//; s/[[:space:]]//g')
+			case "$ip" in
+				''|*:*) continue ;;
+				*.*.*.*) ipset add whitelist "$ip" -exist >/dev/null 2>&1 ;;
+			esac
+		done < "$xhttp_ip"
+	fi
 
 	$IPT -N SS_SPEC_WAN_AC 2>/dev/null
 	$IPT -F SS_SPEC_WAN_AC
-	$IPT -I SS_SPEC_WAN_AC -m mark --mark 255 -j RETURN
 
-	$IPT -I SS_SPEC_WAN_AC -p tcp --dport 53 -d 127.0.0.0/8 -j RETURN
-	[ -n "$server" ] && $IPT -I SS_SPEC_WAN_AC -p tcp ! --dport 53 -d "$server" -j RETURN
+	# Append rules in strict top-to-bottom priority order (matching ipset_nft)
+	$IPT -A SS_SPEC_WAN_AC -m mark --mark 255 -j RETURN
+	$IPT -A SS_SPEC_WAN_AC -p tcp --dport 53 -d 127.0.0.0/8 -j RETURN
+	case "$server" in
+	*.*.*.*)
+		$IPT -A SS_SPEC_WAN_AC -p tcp ! --dport 53 -d "$server" -j RETURN
+		;;
+	esac
 
-	ipset -N gmlan hash:net 2>/dev/null
-	for ip in $LAN_GM_IP; do ipset -! add gmlan "$ip"; done
+	# Access control: blacklist -> whitelist -> fplan -> bplan -> music
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set blacklist dst -j SS_SPEC_WAN_FW
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set blacklist_domain dst -j SS_SPEC_WAN_FW
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set whitelist dst -j RETURN
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set whitelist_domain dst -j RETURN
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set fplan src -j SS_SPEC_WAN_FW
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set bplan src -j RETURN
+
+	if ipset list music -name -quiet >/dev/null 2>&1; then
+		$IPT -A SS_SPEC_WAN_AC -m set --match-set music dst -j RETURN 2>/dev/null
+	fi
 
 	case "$RUNMODE" in
 	router)
+		ipset create ss_spec_wan_ac hash:net -exist 2>/dev/null || return 1
+		ipset flush ss_spec_wan_ac 2>/dev/null
 		ipset -! -R <<-EOF || return 1
-			create ss_spec_wan_ac hash:net
 			$(gen_spec_iplist | sed -e "s/^/add ss_spec_wan_ac /")
 		EOF
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set ss_spec_wan_ac dst -j RETURN
@@ -525,7 +603,7 @@ ipset_iptables() {
 		$IPT -A SS_SPEC_WAN_AC -j SS_SPEC_WAN_FW
 		;;
 	gfw)
-		ipset -N gfwlist hash:net 2>/dev/null
+		ipset create gfwlist hash:net -exist 2>/dev/null || return 1
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set china dst -j RETURN
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set gfwlist dst -j SS_SPEC_WAN_FW
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set gmlan src -m set ! --match-set china dst -j SS_SPEC_WAN_FW
@@ -535,32 +613,7 @@ ipset_iptables() {
 		;;
 	esac
 
-	ipset -N fplan hash:net 2>/dev/null
-	for ip in $LAN_FP_IP; do ipset -! add fplan "$ip"; done
-	$IPT -I SS_SPEC_WAN_AC -m set --match-set fplan src -j SS_SPEC_WAN_FW
-
-	ipset -N bplan hash:net 2>/dev/null
-	for ip in $LAN_BP_IP; do ipset -! add bplan "$ip"; done
-	$IPT -I SS_SPEC_WAN_AC -m set --match-set bplan src -j RETURN
-
-	ipset -N whitelist hash:net 2>/dev/null
-	if [ -f "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
-		while IFS= read -r ip; do
-			[ -n "$ip" ] && ipset add whitelist "$ip" -exist
-		done < "$xhttp_ip"
-	fi
-
-	ipset -N blacklist hash:net 2>/dev/null
-	$IPT -I SS_SPEC_WAN_AC -m set --match-set blacklist dst -j SS_SPEC_WAN_FW
-	$IPT -I SS_SPEC_WAN_AC -m set --match-set whitelist dst -j RETURN
-
-	if [ $(ipset list music -name -quiet | grep music) ]; then
-		$IPT -I SS_SPEC_WAN_AC -m set --match-set music dst -j RETURN 2>/dev/null
-	fi
-
-	for ip in $WAN_BP_IP; do ipset -! add whitelist "$ip"; done
-	for ip in $WAN_FW_IP; do ipset -! add blacklist "$ip"; done
-	return $?
+	return 0
 }
 
 fw_rule() {
@@ -805,10 +858,9 @@ ac_rule_iptables() {
 			;;
 		esac
 	fi
-	ipset -! -R <<-EOF || return 1
-		create ss_spec_lan_ac hash:net
-		$(for ip in ${LAN_AC_IP#?}; do echo "add ss_spec_lan_ac $ip"; done)
-	EOF
+	ipset create ss_spec_lan_ac hash:net -exist 2>/dev/null || return 1
+	ipset flush ss_spec_lan_ac 2>/dev/null
+	ipset_add_ipv4_list ss_spec_lan_ac ${LAN_AC_IP#?}
 
 	# Block UDP port 443 when TPROXY not Enable
 	if [ -z "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
@@ -860,8 +912,9 @@ ac_rule_iptables() {
 		$IPT -I OUTPUT 1 -p tcp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_WAN_AC
 		;;
 	2)
+		ipset create ssr_gen_router hash:net -exist 2>/dev/null || return 1
+		ipset flush ssr_gen_router 2>/dev/null
 		ipset -! -R <<-EOF || return 1
-			create ssr_gen_router hash:net
 			$(gen_spec_iplist | sed -e "s/^/add ssr_gen_router /")
 		EOF
 			$IPT -N SS_SPEC_ROUTER 2>/dev/null
@@ -1003,14 +1056,18 @@ tp_rule_nft() {
 	$NFT add rule ip ss_spec_mangle ss_spec_tproxy udp dport 53 return 2>/dev/null
 
 	# avoid redirecting to udp server address
-	if [ -n "$server" ]; then
+	case "$server" in
+	*.*.*.*)
 		$NFT add rule ip ss_spec_mangle ss_spec_tproxy udp dport != 53 ip daddr "$server" return 2>/dev/null
-	fi
+		;;
+	esac
 
 	# if server != SERVER add SERVER to whitelist set (so tproxy won't touch it)
-	if [ -n "$SERVER" ] && [ "$server" != "$SERVER" ]; then
-		$NFT add element ip ss_spec_mangle whitelist "{ $SERVER }" 2>/dev/null
-	fi
+	case "$SERVER" in
+	*.*.*.*)
+		[ "$server" != "$SERVER" ] && $NFT add element ip ss_spec_mangle whitelist "{ $SERVER }" 2>/dev/null
+		;;
+	esac
 
 	# access control and tproxy rules
 	$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $EXT_ARGS ip daddr @blacklist counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
@@ -1099,6 +1156,7 @@ tp_rule_iptables() {
 	$ipt -N SS_SPEC_TPROXY 2>/dev/null
 	$ipt -F SS_SPEC_TPROXY
 
+	$ipt -A SS_SPEC_TPROXY -m mark --mark 255 -j RETURN
 	$ipt -A SS_SPEC_TPROXY -p udp --dport 53 -j RETURN
 
 	local MATCH_SET=""
@@ -1116,10 +1174,9 @@ tp_rule_iptables() {
 			;;
 		esac
 	fi
-	ipset -! -R <<-EOF || return 1
-		create ss_spec_lan_ac hash:net
-		$(for ip in ${LAN_AC_IP#?}; do echo "add ss_spec_lan_ac $ip"; done)
-	EOF
+	ipset create ss_spec_lan_ac hash:net -exist 2>/dev/null || return 1
+	ipset flush ss_spec_lan_ac 2>/dev/null
+	ipset_add_ipv4_list ss_spec_lan_ac ${LAN_AC_IP#?}
 
 	for net in \
 		0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
@@ -1127,37 +1184,53 @@ tp_rule_iptables() {
 	do
 		$ipt -A SS_SPEC_TPROXY -p udp -d "$net" -j RETURN
 	done
-	[ -n "$SERVER" ] && $ipt -A SS_SPEC_TPROXY -p udp ! --dport 53 -d "$SERVER" -j RETURN
-	[ -n "$SERVER" ] && [ "$server" != "$SERVER" ] && ipset -! add whitelist "$SERVER"
+	case "$server" in
+	*.*.*.*)
+		$ipt -A SS_SPEC_TPROXY -p udp ! --dport 53 -d "$server" -j RETURN
+		;;
+	esac
+	case "$SERVER" in
+	*.*.*.*)
+		[ "$server" != "$SERVER" ] && $ipt -A SS_SPEC_TPROXY -p udp ! --dport 53 -d "$SERVER" -j RETURN
+		[ "$server" != "$SERVER" ] && ipset add whitelist "$SERVER" -exist >/dev/null 2>&1
+		;;
+	esac
 	# Add xhttp to whitelist
 	if [ -s "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
 		while IFS= read -r ip || [ -n "$ip" ]; do
-			ip=$(printf '%s' "$ip" | tr -d '\r')
+			ip=$(printf '%s' "$ip" | tr -d '\r' | sed 's/#.*//; s/[[:space:]]//g')
 			case "$ip" in
-				''|\#*) continue ;;
+				''|*:*) continue ;;
+				*.*.*.*) ipset add whitelist "$ip" -exist >/dev/null 2>&1 ;;
 			esac
-			ipset add whitelist "$ip" -exist >/dev/null 2>&1
 		done < "$xhttp_ip"
 	fi
+	# Access control: blacklist -> whitelist -> bplan -> fplan (matching tp_rule_nft)
+	$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set blacklist dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
+	$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set blacklist_domain dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
+	$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set whitelist dst -j RETURN
+	$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set whitelist_domain dst -j RETURN
 	$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set bplan src -j RETURN
 	$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set fplan src -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 	case "$RUNMODE" in
 	router)
+		ipset create ss_spec_wan_ac hash:net -exist 2>/dev/null || return 1
+		ipset flush ss_spec_wan_ac 2>/dev/null
 		ipset -! -R <<-EOF || return 1
-			create ss_spec_wan_ac hash:net
 			$(gen_spec_iplist | sed -e "s/^/add ss_spec_wan_ac /")
 		EOF
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set ss_spec_wan_ac dst -j RETURN
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set china dst -j RETURN
 		$ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j DROP
-		$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j DROP 
+		$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j DROP
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set gmlan src -m set ! --match-set china dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set ! --match-set ss_spec_wan_ac dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		;;
 	gfw)
+		ipset create gfwlist hash:net -exist 2>/dev/null || return 1
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set china dst -j RETURN
 		$ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j DROP
-		$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j DROP 
+		$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j DROP
 		$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set gfwlist dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set gmlan src -m set ! --match-set china dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		;;
@@ -1244,20 +1317,22 @@ gen_include_nft() {
 }
 
 gen_include_iptables() {
+	[ -n "$FWI" ] && echo '#!/bin/sh' >"$FWI"
 	extract_rules() {
 		echo "*$1"
-		iptables-save -t $1 | grep SS_SPEC_ | sed -e "s/^-A \(OUTPUT\|PREROUTING\)/-I \1 1/"
+		"$IPT_SAVE" -t "$1" | grep SS_SPEC_ | sed -e "s/^-A \(OUTPUT\|PREROUTING\)/-I \1 1/"
 		echo 'COMMIT'
 	}
-	cat <<-EOF >>$FWI
-		iptables-save -c | grep -v "SS_SPEC" | iptables-restore -c
-		iptables-restore -n <<-EOT
+	cat <<-EOF >>"$FWI"
+		"$IPT_SAVE" -c | grep -v "SS_SPEC" | "$IPT_RESTORE" -w -c
+		"$IPT_RESTORE" -w -n <<-EOT
 		$(extract_rules nat)
 		$(extract_rules mangle)
 		EOT
 	EOF
 
 	ipv6_gen_include || return 1
+	chmod +x "$FWI"
 }
 
 # Check nftables rules status

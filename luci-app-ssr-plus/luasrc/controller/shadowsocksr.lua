@@ -1822,11 +1822,10 @@ local function probe_nodes_batch(raw_items)
 	local added_bypass_ips = {}
 	if run_mode ~= "gfw" then
 		local existing = {}
-		if use_nft then
-			local out = luci.sys.exec("nft list set inet ss_spec whitelist 2>/dev/null") or ""
-			for ip in out:gmatch("%d+%.%d+%.%d+%.%d+") do
-				existing[ip] = true
-			end
+		local out = use_nft and (luci.sys.exec("nft list set inet ss_spec whitelist 2>/dev/null") or "")
+			or (luci.sys.exec("ipset list whitelist 2>/dev/null") or "")
+		for ip in out:gmatch("%d+%.%d+%.%d+%.%d+") do
+			existing[ip] = true
 		end
 		local seen_ip = {}
 		for _, j in ipairs(jobs) do
@@ -1838,7 +1837,7 @@ local function probe_nodes_batch(raw_items)
 							added_bypass_ips[#added_bypass_ips + 1] = a.address
 						end
 					else
-						if luci.sys.call("ipset add ss_spec_wan_ac " .. a.address .. " 2>/dev/null") == 0 then
+						if luci.sys.call("ipset add whitelist " .. a.address .. " -exist 2>/dev/null") == 0 then
 							added_bypass_ips[#added_bypass_ips + 1] = a.address
 						end
 					end
@@ -1990,7 +1989,7 @@ local function probe_nodes_batch(raw_items)
 			if use_nft then
 				luci.sys.call("nft delete element inet ss_spec whitelist { " .. ip .. " } 2>/dev/null")
 			else
-				luci.sys.call("ipset del ss_spec_wan_ac " .. ip .. " 2>/dev/null")
+				luci.sys.call("ipset del whitelist " .. ip .. " 2>/dev/null")
 			end
 		end
 	end
@@ -2097,13 +2096,10 @@ end
 function check_port()
 	local retstring = "<br /><br />"
 	local c = require "luci.model.uci".cursor()
-	local use_nft = use_fw4_backend()
+	local entries = {}
+	local probe_items = {}
 
 	c:foreach("shadowsocksr", "servers", function(s)
-		if s.type == "clash" then
-			retstring = retstring .. string.format("<font><b style='color:gray'>[%s] Clash panel node.</b></font><br />", xml.pcdata(s.alias or s[".name"] or ""))
-			return
-		end
 		local server_name = ""
 		if s.alias and s.alias ~= "" then
 			server_name = s.alias
@@ -2112,51 +2108,51 @@ function check_port()
 		else
 			server_name = s[".name"] or "unknown"
 		end
-		local safe_name = xml.pcdata(server_name)
-		local host = trim(s.server or "")
-		local port = tonumber(s.server_port)
-		if not is_valid_host(host) or not port or port <= 0 or port > 65535 then
-			retstring = retstring .. string.format("<font><b style='color:red'>[%s] Error.</b></font><br />", safe_name)
-			return
-		end
-
-		-- 临时加入 set（仅针对合法 IPv4）
-		local is_ipv6 = is_ipv6_address(host)
-		local is_ipv4 = datatypes.ip4addr(host)
-		local iret = false
-		if is_ipv4 then
-			if use_nft then
-				iret = luci.sys.call("nft add element inet ss_spec ss_spec_wan_ac { " .. host .. " } 2>/dev/null") == 0
-			else
-				iret = luci.sys.call("ipset add ss_spec_wan_ac " .. host .. " 2>/dev/null") == 0
-			end
-		end
-
-		-- TCP 测试
-		local ret = false
-		local socket = nixio.socket(is_ipv6 and "inet6" or "inet", "stream")
-		if socket then
-			socket:setopt("socket", "rcvtimeo", 2)
-			socket:setopt("socket", "sndtimeo", 2)
-			ret = socket:connect(host, port)
-			socket:close()
-		end
-
-		if ret then
-			retstring = retstring .. string.format("<font><b style='color:green'>[%s] OK.</b></font><br />", safe_name)
-		else
-			retstring = retstring .. string.format("<font><b style='color:red'>[%s] Error.</b></font><br />", safe_name)
-		end
-
-		-- 删除临时 set
-		if iret then
-			if use_nft then
-				luci.sys.call("nft delete element inet ss_spec ss_spec_wan_ac { " .. host .. " } 2>/dev/null")
-			else
-				luci.sys.call("ipset del ss_spec_wan_ac " .. host .. " 2>/dev/null")
-			end
+		local entry = {
+			safe_name = xml.pcdata(server_name),
+			is_clash = (s.type == "clash"),
+			sid = s[".name"] or "",
+			result = nil
+		}
+		entries[#entries + 1] = entry
+		if not entry.is_clash then
+			probe_items[#probe_items + 1] = {
+				entry = entry,
+				item = {
+					index = #probe_items + 1,
+					sid = entry.sid,
+					domain = s.server or "",
+					port = s.server_port or "",
+					type = s.type or "",
+					proto = s.v2ray_protocol or ""
+				}
+			}
 		end
 	end)
+
+	local chunk_size = 15
+	for i = 1, #probe_items, chunk_size do
+		local batch = {}
+		local refs = {}
+		for j = i, math.min(i + chunk_size - 1, #probe_items) do
+			batch[#batch + 1] = probe_items[j].item
+			refs[#refs + 1] = probe_items[j].entry
+		end
+		local res_list = probe_nodes_batch(batch)
+		for k, ref in ipairs(refs) do
+			ref.result = res_list[k]
+		end
+	end
+
+	for _, entry in ipairs(entries) do
+		if entry.is_clash then
+			retstring = retstring .. string.format("<font><b style='color:gray'>[%s] Clash panel node.</b></font><br />", entry.safe_name)
+		elseif entry.result and entry.result.socket then
+			retstring = retstring .. string.format("<font><b style='color:green'>[%s] OK.</b></font><br />", entry.safe_name)
+		else
+			retstring = retstring .. string.format("<font><b style='color:red'>[%s] Error.</b></font><br />", entry.safe_name)
+		end
+	end
 
 	luci.http.prepare_content("application/json")
 	luci.http.write_json({ret = retstring})

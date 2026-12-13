@@ -94,7 +94,7 @@ o.rmempty = false
 function o.validate(self, value, section)
 	if value == "1" then
 		local has_nft = is_finded("nft") and is_finded("fw4")
-		local has_ipt = is_finded("ip6tables") and is_finded("ipset") and is_finded("fw3")
+		local has_ipt = (is_finded("ip6tables") or is_finded("ip6tables-legacy")) and is_finded("ipset") and is_finded("fw3")
 		if not has_nft and not has_ipt then
 			return nil, translate("IPv6 proxy requires nftables (fw4+nft) or ip6tables (fw3+ip6tables+ipset).")
 		end
