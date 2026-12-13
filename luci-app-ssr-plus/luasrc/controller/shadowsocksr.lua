@@ -591,6 +591,21 @@ local function save_detect_cache_entry(sid, data)
 	end)
 end
 
+local function save_detect_cache_batch(entries)
+	if type(entries) ~= "table" or next(entries) == nil then
+		return
+	end
+	with_detect_cache_lock(function()
+		local cache = load_detect_cache()
+		for sid, data in pairs(entries) do
+			if sid and sid ~= "" and type(data) == "table" then
+				cache[sid] = data
+			end
+		end
+		nixio.fs.writefile(SERVER_DETECT_CACHE, json.stringify(cache))
+	end)
+end
+
 local function read_component_state(component, action)
 	if not SUPPORTED_COMPONENTS[component] then
 		return nil, 400, "unsupported_component"
@@ -699,6 +714,7 @@ function index()
 	entry({"admin", "services", "shadowsocksr", "clear_log"}, call("clear_log")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "run"}, call("act_status")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "ping"}, call("act_ping")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "ping_batch"}, call("act_ping_batch")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "save_order"}, call("save_order")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "delete_node"}, call("act_delete_node")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "add_subscribe_item"}, call("add_subscribe_item")).leaf = true
@@ -1547,198 +1563,498 @@ function fetch_certbyname()
 	luci.http.write_json(data ~= "" and { code = 1, data = data } or { code = 0 })
 end
 
-function act_ping()
-	local e = {}
-	local domain = luci.http.formvalue("domain")
-	local port = tonumber(luci.http.formvalue("port") or 0)
-	local transport = (luci.http.formvalue("transport") or ""):lower()
-	local wsPath = luci.http.formvalue("wsPath") or ""
-	local host = luci.http.formvalue("host") or ""
-	local tls_host = luci.http.formvalue("tlsHost") or ""
-	local tls = luci.http.formvalue("tls")
-	local type = (luci.http.formvalue("type") or ""):lower()
-	local proto = (luci.http.formvalue("proto") or ""):lower()
-	local reality = luci.http.formvalue("reality")
-	local sid = luci.http.formvalue("sid")
-	e.index = luci.http.formvalue("index")
-
-	if sid and sid ~= "" and uci:get("shadowsocksr", sid) == "servers" then
-		domain = uci:get("shadowsocksr", sid, "server") or domain
-		port = tonumber(uci:get("shadowsocksr", sid, "server_port") or port or 0)
-		transport = (uci:get("shadowsocksr", sid, "transport") or transport or ""):lower()
-		wsPath = uci:get("shadowsocksr", sid, "ws_path") or wsPath
-		host = uci:get("shadowsocksr", sid, "ws_host") or host
-		tls_host = uci:get("shadowsocksr", sid, "tls_host") or tls_host
-		tls = uci:get("shadowsocksr", sid, "tls") or tls
-		type = (uci:get("shadowsocksr", sid, "type") or type or ""):lower()
-		proto = (uci:get("shadowsocksr", sid, "v2ray_protocol") or proto or ""):lower()
-		reality = uci:get("shadowsocksr", sid, "reality") or reality
-	end
-
-	local is_ip = domain and datatypes.ip4addr(domain)
-	local is_ipv6 = domain and is_ipv6_address(domain)
-	if not domain or not is_valid_host(domain) or not port or port <= 0 or port > 65535 then
-		luci.http.prepare_content("application/json")
-		luci.http.write_json({ socket = false, ping = 0 })
-		return
-	end
-	local q_domain = luci.util.shellquote(domain)
-	local probe_host = (tls_host ~= "" and is_valid_host(tls_host) and tls_host) or (host ~= "" and is_valid_host(host) and host) or domain
-	local is_reality = (reality == "1" or reality == "true")
-	local prefers_handshake_latency = (type == "v2ray") and not is_reality
-
-	-- 临时放行防火墙逻辑（仅针对合法 IPv4）
-	local use_nft = use_fw4_backend()
-	local iret = false
-	if is_ip then
-		if use_nft then
-			iret = luci.sys.call("nft add element inet ss_spec ss_spec_wan_ac { " .. domain .. " } 2>/dev/null") == 0
-		else
-			iret = luci.sys.call("ipset add ss_spec_wan_ac " .. domain .. " 2>/dev/null") == 0
+local function encode_dns_query(id, domain, qtype)
+	local parts = {
+		string.char(math.floor(id / 256) % 256, id % 256),
+		string.char(0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+	}
+	for label in domain:gmatch("[^%.]+") do
+		if #label == 0 or #label > 63 then
+			return nil
 		end
+		parts[#parts + 1] = string.char(#label) .. label
 	end
-	-- Hysteria2、TUIC 节点轻量 UDP 端口检测
-	if proto:find("hysteria2") or type:find("hysteria2") or proto:find("tuic") or type:find("tuic") then
-		local udp_cmd = string.format("nping --udp -c 1 -p %d %s 2>/dev/null", port, q_domain)
-		local udp_raw = luci.sys.exec(udp_cmd) or ""
-		local udp_rtt = udp_raw:match("Avg rtt:%s*([0-9.]+)ms")
-		local udp_unreachable = udp_raw:match("[Pp]ort [Uu]nreachable") or udp_raw:match("ICMP")
-		local udp_sent = udp_raw:match("Raw packets sent:%s*1")
+	parts[#parts + 1] = string.char(0, 0, qtype, 0, 1)
+	return table.concat(parts)
+end
 
-		e.socket = (udp_unreachable == nil) and (udp_sent ~= nil)
-		e.ping = udp_rtt and normalize_ping_ms(udp_rtt) or nil
+local function skip_dns_name(pkt, pos)
+	local len = #pkt
+	local jumps = 0
+	while pos <= len and jumps < 20 do
+		local b = pkt:byte(pos)
+		if b == 0 then
+			return pos + 1
+		end
+		if b >= 192 then
+			return pos + 2
+		end
+		pos = pos + 1 + b
+		jumps = jumps + 1
+	end
+	return len + 1
+end
 
-		if not e.ping then
-			local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", q_domain)
-			e.ping = normalize_ping_ms(tonumber(luci.sys.exec(icmp_cmd)))
-		end
-		if not e.ping then
-			e.ping = 0
-		end
-	elseif transport == "ws" then
-		-- WebSocket 探测
-		local result = ""
-		local success = false
-		local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", q_domain)
-		e.ping = normalize_ping_ms(tonumber(luci.sys.exec(icmp_cmd)))
-		if not is_ip or probe_host ~= domain then
-			local resolve_arg = ""
-			local final_domain = probe_host
-			if (is_ip or is_ipv6) and probe_host and probe_host ~= "" then
-				resolve_arg = "--resolve " .. luci.util.shellquote(string.format("%s:%d:%s", probe_host, port, domain)) .. " "
+local function parse_dns_answers(pkt)
+	if not pkt or #pkt < 12 then
+		return nil, {}
+	end
+	local id = pkt:byte(1) * 256 + pkt:byte(2)
+	local qdcount = pkt:byte(5) * 256 + pkt:byte(6)
+	local ancount = pkt:byte(7) * 256 + pkt:byte(8)
+	local pos = 13
+	for _ = 1, qdcount do
+		pos = skip_dns_name(pkt, pos) + 4
+	end
+	local addrs = {}
+	for _ = 1, ancount do
+		if pos > #pkt then break end
+		pos = skip_dns_name(pkt, pos)
+		if pos + 9 > #pkt then break end
+		local rtype = pkt:byte(pos) * 256 + pkt:byte(pos + 1)
+		local rdlen = pkt:byte(pos + 8) * 256 + pkt:byte(pos + 9)
+		pos = pos + 10
+		if pos + rdlen - 1 > #pkt then break end
+		if rtype == 1 and rdlen == 4 then
+			local ip = string.format("%d.%d.%d.%d", pkt:byte(pos), pkt:byte(pos + 1), pkt:byte(pos + 2), pkt:byte(pos + 3))
+			addrs[#addrs + 1] = { family = "inet", address = ip }
+		elseif rtype == 28 and rdlen == 16 then
+			local hex = {}
+			for k = 0, 14, 2 do
+				hex[#hex + 1] = string.format("%x", pkt:byte(pos + k) * 256 + pkt:byte(pos + k + 1))
 			end
-			local prefix = (tls == '1') and "https://" or "http://"
-			local safe_ws_path = tostring(wsPath or ""):gsub("[\r\n]", "")
-			local url_host = is_ipv6_address(final_domain) and ("[" .. final_domain .. "]") or final_domain
-			local address = prefix .. url_host .. ':' .. tostring(port) .. safe_ws_path
-			local cmd = string.format(
-				"curl --http1.1 -m 2 -ksN -o /dev/null %s" ..
-				"-w 'time_connect=%%{time_connect}\\ntime_appconnect=%%{time_appconnect}\\nhttp_code=%%{http_code}' " ..
-				"%s" ..
-				"-H 'Connection: Upgrade' -H 'Upgrade: websocket' " ..
-				"-H 'Sec-WebSocket-Key: SGVsbG8sIHdvcmxkIQ==' " ..
-				"-H 'Sec-WebSocket-Version: 13' %s 2>/dev/null",
-				resolve_arg,
-				(probe_host and probe_host ~= "") and ("-H " .. luci.util.shellquote("Host: " .. probe_host) .. " ") or "",
-				luci.util.shellquote(address)
-			)
-			result = luci.sys.exec(cmd) or ""
-			success = (string.match(result, "http_code=(%d+)") == "101")
+			addrs[#addrs + 1] = { family = "inet6", address = table.concat(hex, ":") }
 		end
-		if not success then
-			local socket = nixio.socket(is_ipv6 and "inet6" or "inet", "stream")
-			if socket then
-				socket:setopt("socket", "rcvtimeo", 3)
-				socket:setopt("socket", "sndtimeo", 3)
-				success = socket:connect(domain, port)
-				socket:close()
+		pos = pos + rdlen
+	end
+	return id, addrs
+end
+
+local function dedup_and_order_addrs(list)
+	local inet_list, inet6_list = {}, {}
+	local seen = {}
+	for _, a in ipairs(list or {}) do
+		if a and a.address and a.family then
+			local key = a.family .. "|" .. a.address
+			if not seen[key] then
+				seen[key] = true
+				if a.family == "inet" then
+					inet_list[#inet_list + 1] = a
+				elseif a.family == "inet6" then
+					inet6_list[#inet6_list + 1] = a
+				end
 			end
 		end
-		e.socket = success
-		if not e.ping then
-			local ping_time = tonumber(string.match(result, "time_connect=(%d+.%d%d%d)"))
-			local appconnect_time = tonumber(string.match(result, "time_appconnect=(%d+.%d%d%d)"))
-			if appconnect_time and appconnect_time > 0 then
-				e.ping = normalize_ping_ms(appconnect_time, 1000)
-			elseif ping_time and ping_time > 0 then
-				e.ping = normalize_ping_ms(ping_time, 1000)
+	end
+	local ordered = {}
+	if inet_list[1] then ordered[#ordered + 1] = inet_list[1] end
+	if inet6_list[1] then ordered[#ordered + 1] = inet6_list[1] end
+	return ordered
+end
+
+local function resolve_hosts_batch(hosts, timeout_ms)
+	timeout_ms = timeout_ms or 1500
+	local results = {}
+	local pending_hosts = {}
+	for _, h in ipairs(hosts) do
+		if h and h ~= "" and not results[h] then
+			if datatypes.ip4addr(h) then
+				results[h] = { { family = "inet", address = h } }
+			elseif is_ipv6_address(h) then
+				results[h] = { { family = "inet6", address = h } }
 			else
-				e.ping = detect_tcp_connect_ms(domain, port) or 0
+				results[h] = {}
+				pending_hosts[#pending_hosts + 1] = h
 			end
 		end
-	else
-		local socket = nixio.socket(is_ipv6 and "inet6" or "inet", "stream")
-		if socket then
-			socket:setopt("socket", "rcvtimeo", 3)
-			socket:setopt("socket", "sndtimeo", 3)
-			e.socket = socket:connect(domain, port)
-			socket:close()
-		end
+	end
+	if #pending_hosts == 0 then
+		return results
+	end
 
-		if prefers_handshake_latency and (tls == "1" or tls_host ~= "" or proto == "vless" or proto == "vmess") then
-			e.ping = detect_tls_handshake_ms(domain, port, "", probe_host, domain, false)
-		end
+	local sock = nixio.socket("inet", "dgram")
+	if sock then
+		sock:setblocking(false)
+		if sock:connect("127.0.0.1", 53) then
+			local queries = {}
+			local qid = (nixio.getpid() * 31) % 50000 + 1000
+			local sent_s, sent_u = nixio.gettimeofday()
+			for _, h in ipairs(pending_hosts) do
+				for _, qtype in ipairs({ 1, 28 }) do
+					qid = (qid % 60000) + 1
+					local pkt = encode_dns_query(qid, h, qtype)
+					if pkt then
+						queries[qid] = { host = h, pkt = pkt, done = false, retried = false }
+						sock:send(pkt)
+					end
+				end
+			end
 
-		if not e.ping then
-			if not is_reality then
-				e.ping = detect_tcp_connect_ms(domain, port)
+			local remaining = 0
+			for _ in pairs(queries) do remaining = remaining + 1 end
+			local ds, du = nixio.gettimeofday()
+			ds = ds + math.floor(timeout_ms / 1000)
+			du = du + (timeout_ms % 1000) * 1000
+			local pfd = { { fd = sock, events = nixio.poll_flags("in") } }
+
+			while remaining > 0 do
+				local ns, nu = nixio.gettimeofday()
+				local rem = math.floor((ds - ns) * 1000 + (du - nu) / 1000)
+				if rem <= 0 then break end
+				if ((ns - sent_s) * 1000 + (nu - sent_u) / 1000) >= 600 then
+					for _, q in pairs(queries) do
+						if not q.done and not q.retried then
+							q.retried = true
+							sock:send(q.pkt)
+						end
+					end
+				end
+				local r = nixio.poll(pfd, math.min(rem, 100))
+				if r and r > 0 then
+					while true do
+						local pkt = sock:recv(2048)
+						if not pkt or #pkt == 0 then break end
+						local id, addrs = parse_dns_answers(pkt)
+						if id and queries[id] and not queries[id].done then
+							queries[id].done = true
+							remaining = remaining - 1
+							local list = results[queries[id].host]
+							for _, a in ipairs(addrs) do
+								list[#list + 1] = a
+							end
+						end
+					end
+				end
 			end
 		end
-		if not e.ping then
-			local icmp_cmd = string.format("ping -c 1 -W 1 %s 2>/dev/null | grep -o 'time=[0-9.]*' | cut -d= -f2", q_domain)
-			e.ping = normalize_ping_ms(tonumber(luci.sys.exec(icmp_cmd)))
-		end
+		sock:close()
+	end
 
-		if not e.ping then
-			local udp_cmd = string.format("nping --udp -c 1 -p %d %s 2>/dev/null | grep -o 'Avg rtt: [0-9.]*ms' | awk '{print $3}' | sed 's/ms//' | head -1", port, q_domain)
-			local udp_res = luci.sys.exec(udp_cmd)
-			if udp_res and udp_res ~= "" then
-				local ping_num = tonumber(udp_res)
-				if ping_num then e.ping = normalize_ping_ms(ping_num) end
+	-- 对 UDP DNS 未命中的域名回退 nixio.getaddrinfo（兼容 /etc/hosts 或非 127.0.0.1:53 环境）
+	for _, h in ipairs(pending_hosts) do
+		if #results[h] == 0 then
+			local infos = nixio.getaddrinfo(h)
+			if type(infos) == "table" then
+				for _, inf in ipairs(infos) do
+					if inf.address and (inf.family == "inet" or inf.family == "inet6") then
+						results[h][#results[h] + 1] = { family = inf.family, address = inf.address }
+					end
+				end
 			end
 		end
+		results[h] = dedup_and_order_addrs(results[h])
+	end
 
-		if (not e.ping or e.ping == 0) and domain and port > 0 then
-			local url_host = is_ipv6 and ("[" .. domain .. "]") or domain
-			local schemes = { "https", "http" }
-			for _, scheme in ipairs(schemes) do
-				local connect_cmd = string.format(
-					"curl -m 2 -ksS -o /dev/null -w 'time_connect=%%{time_connect}' %s 2>/dev/null",
-					luci.util.shellquote(string.format("%s://%s:%d", scheme, url_host, port))
-				)
-				local connect_res = luci.sys.exec(connect_cmd) or ""
-				local connect_time = tonumber(connect_res:match("time_connect=([0-9.]+)"))
-				if connect_time and connect_time > 0 then
-					e.ping = normalize_ping_ms(connect_time, 1000)
-					break
+	return results
+end
+
+local function probe_icmp_fallback(addr, family)
+	if not addr or addr == "" then
+		return false, 0
+	end
+	local flag = (family == "inet6") and "-6" or "-4"
+	local cmd = string.format("ping %s -c 1 -W 1 %s 2>/dev/null", flag, luci.util.shellquote(addr))
+	local raw = luci.sys.exec(cmd) or ""
+	local ms = raw:match("time=([0-9.]+)")
+	if ms then
+		local val = normalize_ping_ms(tonumber(ms)) or 1
+		return true, val
+	end
+	return false, 0
+end
+
+local function probe_nodes_batch(raw_items)
+	local results = {}
+	local jobs = {}
+	local host_list = {}
+
+	for i, item in ipairs(raw_items or {}) do
+		local sid = trim(item.sid or "")
+		local domain = trim(item.domain or "")
+		local port = tonumber(item.port or 0) or 0
+		local ntype = trim(item.type or ""):lower()
+		local proto = trim(item.proto or ""):lower()
+		local has_obfs = false
+
+		if sid ~= "" and is_valid_sid(sid) and uci:get("shadowsocksr", sid) == "servers" then
+			domain = trim(uci:get("shadowsocksr", sid, "server") or domain)
+			port = tonumber(uci:get("shadowsocksr", sid, "server_port") or port or 0) or 0
+			ntype = trim(uci:get("shadowsocksr", sid, "type") or ntype):lower()
+			proto = trim(uci:get("shadowsocksr", sid, "v2ray_protocol") or proto):lower()
+			local flag_obfs = trim(uci:get("shadowsocksr", sid, "flag_obfs") or "")
+			local obfs_type = trim(uci:get("shadowsocksr", sid, "obfs_type") or "")
+			has_obfs = (flag_obfs == "1" and obfs_type ~= "" and obfs_type ~= "none")
+		end
+
+		local res = {
+			index = item.index,
+			sid = sid,
+			socket = false,
+			ping = 0
+		}
+		results[i] = res
+
+		if domain ~= "" and is_valid_host(domain) and port > 0 and port <= 65535 and ntype ~= "clash" then
+			local is_quic = (proto:find("hysteria2", 1, true) or ntype:find("hysteria2", 1, true) or proto:find("tuic", 1, true) or ntype:find("tuic", 1, true)) ~= nil
+			jobs[#jobs + 1] = {
+				res = res,
+				sid = sid,
+				domain = domain,
+				port = port,
+				ntype = ntype,
+				proto = proto,
+				is_quic = is_quic,
+				has_obfs = has_obfs
+			}
+			host_list[#host_list + 1] = domain
+		end
+	end
+
+	if #jobs == 0 then
+		return results
+	end
+
+	local dns_map = resolve_hosts_batch(host_list, 1500)
+
+	-- 非 gfw 模式下临时放行待测 IPv4，避免探测流量经由当前代理转发导致延迟失真
+	local run_mode = trim(uci:get_first("shadowsocksr", "global", "run_mode") or "gfw")
+	local use_nft = use_fw4_backend()
+	local added_bypass_ips = {}
+	if run_mode ~= "gfw" then
+		local existing = {}
+		if use_nft then
+			local out = luci.sys.exec("nft list set inet ss_spec whitelist 2>/dev/null") or ""
+			for ip in out:gmatch("%d+%.%d+%.%d+%.%d+") do
+				existing[ip] = true
+			end
+		end
+		local seen_ip = {}
+		for _, j in ipairs(jobs) do
+			for _, a in ipairs(dns_map[j.domain] or {}) do
+				if a.family == "inet" and datatypes.ip4addr(a.address) and not seen_ip[a.address] and not existing[a.address] then
+					seen_ip[a.address] = true
+					if use_nft then
+						if luci.sys.call("nft add element inet ss_spec whitelist { " .. a.address .. " } 2>/dev/null") == 0 then
+							added_bypass_ips[#added_bypass_ips + 1] = a.address
+						end
+					else
+						if luci.sys.call("ipset add ss_spec_wan_ac " .. a.address .. " 2>/dev/null") == 0 then
+							added_bypass_ips[#added_bypass_ips + 1] = a.address
+						end
+					end
 				end
 			end
 		end
 	end
 
-	-- 4. 清理防火墙规则
-	if iret then
-		if use_nft then
-			luci.sys.call("nft delete element inet ss_spec ss_spec_wan_ac { " .. domain .. " } 2>/dev/null")
-		else
-			luci.sys.call("ipset del ss_spec_wan_ac " .. domain .. " 2>/dev/null")
+	-- RFC 9000 QUIC Version Negotiation 触发包（greased version 0x0a0a0a0a，补齐至 1200 字节）
+	local quic_hdr = string.char(0xc0, 0x0a, 0x0a, 0x0a, 0x0a, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x08, 9, 10, 11, 12, 13, 14, 15, 16)
+	local quic_pkt = quic_hdr .. string.rep(string.char(0), 1200 - #quic_hdr)
+
+	local function open_probe_socket(state)
+		if state.sock then
+			state.sock:close()
+			state.sock = nil
+		end
+		state.addr_idx = state.addr_idx + 1
+		local target = state.addrs[state.addr_idx]
+		if not target then
+			state.done = true
+			return false
+		end
+		local sock = nixio.socket(target.family, state.job.is_quic and "dgram" or "stream")
+		if not sock then
+			return open_probe_socket(state)
+		end
+		sock:setblocking(false)
+		local s1, u1 = nixio.gettimeofday()
+		local ok = sock:connect(target.address, state.job.port)
+		if state.job.is_quic then
+			if not ok then
+				sock:close()
+				return open_probe_socket(state)
+			end
+			sock:send(quic_pkt)
+		end
+		state.sock = sock
+		state.target = target
+		state.s1, state.u1 = s1, u1
+		state.retry_count = 0
+		return true
+	end
+
+	local active = {}
+	for _, j in ipairs(jobs) do
+		local addrs = dns_map[j.domain]
+		if addrs and #addrs > 0 then
+			local st = {
+				job = j,
+				addrs = addrs,
+				addr_idx = 0,
+				sock = nil,
+				target = nil,
+				s1 = 0,
+				u1 = 0,
+				retry_count = 0,
+				refused = false,
+				done = false
+			}
+			if open_probe_socket(st) then
+				active[#active + 1] = st
+			end
 		end
 	end
 
-	if sid and sid ~= "" then
-		save_detect_cache_entry(sid, {
-			server = domain or "",
-			port = port or 0,
-			type = type or "",
-			proto = proto or "",
-			socket = e.socket and true or false,
-			ping = tonumber(e.ping) or 0,
-			time = os.time()
-		})
+	local timeout_ms = 2400
+	local ds, du = nixio.gettimeofday()
+	ds = ds + math.floor(timeout_ms / 1000)
+	du = du + (timeout_ms % 1000) * 1000
+
+	while true do
+		local pollfds, map = {}, {}
+		local ns, nu = nixio.gettimeofday()
+		for _, st in ipairs(active) do
+			if not st.done and st.sock then
+				if st.job.is_quic and st.retry_count < 2 then
+					local elapsed = (ns - st.s1) * 1000 + (nu - st.u1) / 1000
+					if elapsed >= 650 then
+						st.retry_count = st.retry_count + 1
+						st.s1, st.u1 = ns, nu
+						st.sock:send(quic_pkt)
+					end
+				end
+				local ev = st.job.is_quic and nixio.poll_flags("in", "err") or nixio.poll_flags("out", "err")
+				pollfds[#pollfds + 1] = { fd = st.sock, events = ev }
+				map[#map + 1] = st
+			end
+		end
+		if #pollfds == 0 then break end
+		local rem = math.floor((ds - ns) * 1000 + (du - nu) / 1000)
+		if rem <= 0 then break end
+		local r = nixio.poll(pollfds, math.min(rem, 100))
+		local es, eu = nixio.gettimeofday()
+		if r and r > 0 then
+			for idx, pfd in ipairs(pollfds) do
+				if pfd.revents and pfd.revents ~= 0 then
+					local st = map[idx]
+					local rtt = math.floor(((es - st.s1) * 1000 + (eu - st.u1) / 1000) + 0.5)
+					if rtt < 1 then rtt = 1 end
+					if st.job.is_quic then
+						local data, code, msg = st.sock:recv(2048)
+						if data and #data > 0 then
+							st.job.res.socket = true
+							st.job.res.ping = rtt
+							st.done = true
+							st.sock:close()
+							st.sock = nil
+						else
+							if msg and tostring(msg):lower():find("refused", 1, true) then
+								st.refused = true
+							end
+							open_probe_socket(st)
+						end
+					else
+						local so_err = st.sock:getopt("socket", "error")
+						if so_err == 0 then
+							st.job.res.socket = true
+							st.job.res.ping = rtt
+							st.done = true
+							st.sock:close()
+							st.sock = nil
+						else
+							open_probe_socket(st)
+						end
+					end
+				end
+			end
+		end
 	end
 
+	for _, st in ipairs(active) do
+		if st.sock then
+			st.sock:close()
+			st.sock = nil
+		end
+		-- Hysteria2 启用 Salamander/Gecko 混淆时服务端会丢弃未混淆 QUIC 包，未收到 Port Unreachable 时回退 ICMP
+		if not st.job.res.socket and st.job.is_quic and st.job.has_obfs and not st.refused and st.target then
+			local ok, ms = probe_icmp_fallback(st.target.address, st.target.family)
+			if ok then
+				st.job.res.socket = true
+				st.job.res.ping = ms
+			end
+		end
+	end
+
+	if #added_bypass_ips > 0 then
+		for _, ip in ipairs(added_bypass_ips) do
+			if use_nft then
+				luci.sys.call("nft delete element inet ss_spec whitelist { " .. ip .. " } 2>/dev/null")
+			else
+				luci.sys.call("ipset del ss_spec_wan_ac " .. ip .. " 2>/dev/null")
+			end
+		end
+	end
+
+	local cache_batch = {}
+	local now_ts = os.time()
+	for _, j in ipairs(jobs) do
+		if j.sid and j.sid ~= "" then
+			cache_batch[j.sid] = {
+				server = j.domain or "",
+				port = j.port or 0,
+				type = j.ntype or "",
+				proto = j.proto or "",
+				socket = j.res.socket and true or false,
+				ping = tonumber(j.res.ping) or 0,
+				time = now_ts
+			}
+		end
+	end
+	save_detect_cache_batch(cache_batch)
+
+	return results
+end
+
+function act_ping()
+	local item = {
+		index = luci.http.formvalue("index"),
+		sid = luci.http.formvalue("sid"),
+		domain = luci.http.formvalue("domain"),
+		port = luci.http.formvalue("port"),
+		transport = luci.http.formvalue("transport"),
+		wsPath = luci.http.formvalue("wsPath"),
+		host = luci.http.formvalue("host"),
+		tlsHost = luci.http.formvalue("tlsHost"),
+		tls = luci.http.formvalue("tls"),
+		type = luci.http.formvalue("type"),
+		proto = luci.http.formvalue("proto"),
+		reality = luci.http.formvalue("reality")
+	}
+	local list = probe_nodes_batch({ item })
+	local e = list[1] or { index = item.index, socket = false, ping = 0 }
 	luci.http.prepare_content("application/json")
 	luci.http.write_json(e)
+end
+
+function act_ping_batch()
+	local raw = luci.http.formvalue("items") or ""
+	local parsed = json.parse(raw)
+	if type(parsed) ~= "table" then
+		luci.http.status(400, "Bad Request")
+		luci.http.prepare_content("application/json")
+		luci.http.write_json({ results = {}, error = "invalid_items" })
+		return
+	end
+	local bounded = {}
+	local max_batch = 20
+	for i = 1, math.min(#parsed, max_batch) do
+		if type(parsed[i]) == "table" then
+			bounded[#bounded + 1] = parsed[i]
+		end
+	end
+	local results = probe_nodes_batch(bounded)
+	luci.http.prepare_content("application/json")
+	luci.http.write_json({ results = results })
 end
 
 function check_status()

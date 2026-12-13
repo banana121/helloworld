@@ -93,7 +93,7 @@
 			const realities = document.getElementsByClassName("reality");
 			const startText = '<%:Start Detection%>';
 			const stopText = '<%:Stop Detection%>';
-			const maxConcurrent = 1;
+			const batchSize = 10;
 			let activeRunId = 0;
 			let probing = false;
 			let queueIndex = 0;
@@ -163,9 +163,35 @@
 				}
 			};
 
-			const xhr = (index, runId) => {
+			const applyProbeResult = (index, result) => {
+				const dom = doms[index];
+				const port = ports[index];
+				if (!dom || !port) return;
+				result = result || {};
+				let col = '#ff0000';
+				if (result.ping) {
+					if (result.ping < 300) col = '#ff3300';
+					if (result.ping < 200) col = '#ff7700';
+					if (result.ping < 100) col = '#249400';
+				}
+				dom.innerHTML = `<font style="color:${col}">${(result.ping ? result.ping : "--") + " ms"}</font>`;
+				if (result.socket) {
+					port.innerHTML = '<font style="color:#249400">ok</font>';
+				} else {
+					port.innerHTML = '<font style="color:#ff0000">fail</font>';
+				}
+			};
+
+			const probeBatch = (indices, runId) => {
 				return new Promise((res) => {
-					const dom = doms[index];
+					if (!indices.length || runId !== activeRunId) {
+						res();
+						return;
+					}
+					const payloadItems = [];
+					for (let i = 0; i < indices.length; i++) {
+						const index = indices[i];
+						const dom = doms[index];
 						const port = ports[index];
 						const transport = transports[index];
 						const wsPath = wsPaths[index];
@@ -175,19 +201,15 @@
 						const type = types[index];
 						const proto = protos[index];
 						const reality = realities[index];
-						if (!dom || !port || runId !== activeRunId) {
-							res();
-							return;
+						if (!dom || !port) continue;
+						if (type && type.getAttribute("hint") === "clash") {
+							dom.innerHTML = '<font style="color:#999999">N/A</font>';
+							port.innerHTML = '<font style="color:#999999">N/A</font>';
+							continue;
 						}
-					if (type && type.getAttribute("hint") === "clash") {
-						dom.innerHTML = '<font style="color:#999999">N/A</font>';
-						port.innerHTML = '<font style="color:#999999">N/A</font>';
-						res();
-						return;
-					}
-					port.innerHTML = '<font style=\"color:#0072c3\">connect</font>';
-							window.ssrXHR.get('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "ping")%>', {
-							index,
+						port.innerHTML = '<font style="color:#0072c3">connect</font>';
+						payloadItems.push({
+							index: index,
 							sid: dom.getAttribute("data-sid") || "",
 							domain: dom.getAttribute("hint") || "",
 							port: port.getAttribute("hint") || "",
@@ -199,36 +221,46 @@
 							type: type ? (type.getAttribute("hint") || "") : "",
 							proto: proto ? (proto.getAttribute("hint") || "") : "",
 							reality: reality ? (reality.getAttribute("hint") || "") : ""
-						},
-					(x, result) => {
+						});
+					}
+
+					if (!payloadItems.length) {
+						res();
+						return;
+					}
+
+					window.ssrXHR.post('<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "ping_batch")%>', {
+						items: JSON.stringify(payloadItems)
+					}, (x, data) => {
 						if (runId !== activeRunId) {
 							res();
 							return;
 						}
-						result = result || {};
-						let col = '#ff0000';
-						if (result.ping) {
-							if (result.ping < 300) col = '#ff3300';
-							if (result.ping < 200) col = '#ff7700';
-							if (result.ping < 100) col = '#249400';
+						const byIndex = {};
+						const list = (data && Array.isArray(data.results)) ? data.results : [];
+						for (let i = 0; i < list.length; i++) {
+							if (list[i] && list[i].index !== undefined && list[i].index !== null) {
+								byIndex[String(list[i].index)] = list[i];
+							}
 						}
-						dom.innerHTML = `<font style=\"color:${col}\">${(result.ping ? result.ping : "--") + " ms"}</font>`;
-						if (result.socket) {
-							port.innerHTML = '<font style=\"color:#249400\">ok</font>';
-						} else {
-							port.innerHTML = '<font style=\"color:#ff0000\">fail</font>';
+						for (let i = 0; i < payloadItems.length; i++) {
+							const idx = payloadItems[i].index;
+							applyProbeResult(idx, byIndex[String(idx)] || { socket: false, ping: 0 });
 						}
 						res();
-					});
+					}, 20000);
 				});
 			};
 
-			const launchNext = (runId) => {
+			const launchNextBatch = (runId) => {
 				if (runId !== activeRunId || queueIndex >= doms.length) {
 					return Promise.resolve();
 				}
-				const index = queueIndex++;
-				return xhr(index, runId).then(() => launchNext(runId));
+				const indices = [];
+				while (queueIndex < doms.length && indices.length < batchSize) {
+					indices.push(queueIndex++);
+				}
+				return probeBatch(indices, runId).then(() => launchNextBatch(runId));
 			};
 
 			const startProbe = () => {
@@ -238,12 +270,7 @@
 				resetProbeDisplay();
 				setProbeState(true);
 
-				const workers = [];
-				for (let i = 0; i < Math.min(maxConcurrent, doms.length); i++) {
-					workers.push(launchNext(runId));
-				}
-
-				Promise.all(workers).then(() => {
+				launchNextBatch(runId).then(() => {
 					if (runId === activeRunId) {
 						setProbeState(false);
 					}
@@ -253,6 +280,11 @@
 			const stopProbe = () => {
 				activeRunId++;
 				setProbeState(false);
+				for (let i = 0; i < ports.length; i++) {
+					if (ports[i] && ports[i].textContent && ports[i].textContent.trim() === 'connect') {
+						ports[i].innerHTML = 'N/A';
+					}
+				}
 			};
 
 			setProbeState(false);
