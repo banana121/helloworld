@@ -1,3 +1,9 @@
+<style>.mar-10 {margin-left: 50px; margin-right: 10px;}</style>
+<fieldset class="cbi-section">
+	<p id="shadowsocksr_status">
+		<em><%:Collecting data...%></em>
+	</p>
+</fieldset>
 <script type="text/javascript">//<![CDATA[
 (function() {
 	var inFlight = false;
@@ -50,8 +56,17 @@
 		try { xhr.send(null); } catch (e) { inFlight = false; }
 	}
 
-	pollStatus();
-	pollTimer = window.setInterval(pollStatus, 3000);
+	function startPoll() {
+		if (pollTimer) return;
+		pollStatus();
+		pollTimer = window.setInterval(pollStatus, 3000);
+	}
+
+	if (document.readyState === 'loading') {
+		document.addEventListener('DOMContentLoaded', startPoll);
+	} else {
+		startPoll();
+	}
 	window.addEventListener('pagehide', function() {
 		if (pollTimer) {
 			window.clearInterval(pollTimer);
@@ -61,9 +76,3 @@
 })();
 //]]>
 </script>
-<style>.mar-10 {margin-left: 50px; margin-right: 10px;}</style>
-<fieldset class="cbi-section">
-	<p id="shadowsocksr_status">
-		<em><%:Collecting data...%></em>
-	</p>
-</fieldset>

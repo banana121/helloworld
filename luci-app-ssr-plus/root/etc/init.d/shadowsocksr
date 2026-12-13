@@ -2359,7 +2359,7 @@ Start_Run() {
 		password=$(uci_get_by_name "$GLOBAL_SERVER" kcp_password)
 		kcp_param=$(uci_get_by_name "$GLOBAL_SERVER" kcp_param)
 		[ "$password" != "" ] && password="--key $password"
-		service_start /usr/bin/kcptun-client -r "$kcp_server:$kcp_port" -l ":$server_port" "$password" "$kcp_param"
+		( exec 1000>&- 2>/dev/null; service_start /usr/bin/kcptun-client -r "$kcp_server:$kcp_port" -l ":$server_port" "$password" "$kcp_param" )
 		kcp_enable_flag=1
 		ARG_UDP=""
 	fi
@@ -2991,7 +2991,7 @@ start_monitor() {
 		local total_count
 		total_count=$((server_count + redir_tcp + redir_udp + kcp_enable_flag + local_enable + pdnsd_enable_flag))
 		if [ "$total_count" -gt 0 ]; then
-			service_start /usr/bin/ssr-monitor "$server_count" "$redir_tcp" "$redir_udp" "$kcp_enable_flag" "$local_enable" "$pdnsd_enable_flag"
+			( exec 1000>&- 2>/dev/null; service_start /usr/bin/ssr-monitor "$server_count" "$redir_tcp" "$redir_udp" "$kcp_enable_flag" "$local_enable" "$pdnsd_enable_flag" )
 		fi
 	fi
 }

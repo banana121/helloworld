@@ -1,23 +1,32 @@
 <%
 local dsp = require "luci.dispatcher"
 -%>
+<fieldset class="cbi-section" id="_log_fieldset">
+	<input class="btn cbi-button cbi-button-remove" type="button" onclick="clearlog(this)" value="<%:Clear logs%>" />
+	<textarea id="log_textarea" class="cbi-input-textarea" style="width: 100%;margin-top: 10px;" data-update="change" rows="20" wrap="off" readonly="readonly"></textarea>
+</fieldset>
 <script type="text/javascript">
 	//<![CDATA[
 	(function() {
 		var logTimer = null;
 		var inFlight = false;
+		var clearing = false;
+		var activeXhr = null;
 
 		function fetchLog() {
-			if (inFlight) return;
+			if (inFlight || clearing) return;
 			var log_textarea = document.getElementById('log_textarea');
 			if (!log_textarea) return;
 			inFlight = true;
 			var xhr = new XMLHttpRequest();
+			activeXhr = xhr;
 			xhr.open('GET', '<%=dsp.build_url("admin", "services", "shadowsocksr", "get_log")%>?_t=' + Date.now(), true);
 			xhr.withCredentials = true;
 			xhr.timeout = 8000;
 			xhr.onload = function() {
+				if (activeXhr === xhr) activeXhr = null;
 				inFlight = false;
+				if (clearing) return;
 				if (xhr.status === 200) {
 					var text = xhr.responseText || '';
 					var logs = text.split("\n");
@@ -28,18 +37,32 @@ local dsp = require "luci.dispatcher"
 				}
 			};
 			xhr.onerror = xhr.ontimeout = xhr.onabort = function() {
+				if (activeXhr === xhr) activeXhr = null;
 				inFlight = false;
 			};
-			xhr.send(null);
+			try {
+				xhr.send(null);
+			} catch (e) {
+				if (activeXhr === xhr) activeXhr = null;
+				inFlight = false;
+			}
 		}
 
 		window.clearlog = function(btn) {
+			if (clearing) return;
+			clearing = true;
 			if (btn) btn.disabled = true;
+			if (activeXhr) {
+				try { activeXhr.abort(); } catch (e) {}
+				activeXhr = null;
+				inFlight = false;
+			}
 			var xhr = new XMLHttpRequest();
 			xhr.open('GET', '<%=dsp.build_url("admin", "services", "shadowsocksr", "clear_log")%>?_t=' + Date.now(), true);
 			xhr.withCredentials = true;
 			xhr.timeout = 10000;
 			xhr.onload = function() {
+				clearing = false;
 				if (btn) btn.disabled = false;
 				if (xhr.status === 200) {
 					var log_textarea = document.getElementById('log_textarea');
@@ -50,9 +73,15 @@ local dsp = require "luci.dispatcher"
 				}
 			};
 			xhr.onerror = xhr.ontimeout = xhr.onabort = function() {
+				clearing = false;
 				if (btn) btn.disabled = false;
 			};
-			xhr.send(null);
+			try {
+				xhr.send(null);
+			} catch (e) {
+				clearing = false;
+				if (btn) btn.disabled = false;
+			}
 		};
 
 		fetchLog();
@@ -66,7 +95,3 @@ local dsp = require "luci.dispatcher"
 	})();
 	//]]>
 </script>
-<fieldset class="cbi-section" id="_log_fieldset">
-	<input class="btn cbi-button cbi-button-remove" type="button" onclick="clearlog(this)" value="<%:Clear logs%>" />
-	<textarea id="log_textarea" class="cbi-input-textarea" style="width: 100%;margin-top: 10px;" data-update="change" rows="20" wrap="off" readonly="readonly"></textarea>
-</fieldset>
