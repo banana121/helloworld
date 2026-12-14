@@ -1241,29 +1241,37 @@ normalize_xray_protocol_nodes() {
 	local changed=0
 	local subscribe_sid
 	local key
+	local has_mihomo has_sslocal has_xray
+
+	has_mihomo="$(first_type mihomo)"
+	has_sslocal="$(first_type sslocal)"
+	has_xray="$(first_type xray)"
 
 	_migrate_xray_protocol_node() {
 		local section="$1"
 		local type
 		local v2ray_protocol
+		local tls
 
-		type="$(uci_get_by_name "$section" type)"
-		v2ray_protocol="$(uci_get_by_name "$section" v2ray_protocol)"
+		config_get type "$section" type
+		config_get v2ray_protocol "$section" v2ray_protocol
 
 		if [ "$type" = "ss" ] || [ "$type" = "ss-libev" ]; then
-			if [ -n "$(first_type mihomo)" ]; then
-				uci -q set "$NAME.$section.type=ss"
-				changed=1
-			elif [ -n "$(first_type sslocal)" ]; then
+			if [ -n "$has_mihomo" ]; then
+				if [ "$type" != "ss" ]; then
+					uci -q set "$NAME.$section.type=ss"
+					changed=1
+				fi
+			elif [ -n "$has_sslocal" ]; then
 				uci -q set "$NAME.$section.type=ss-rust"
 				changed=1
-			elif [ -n "$(first_type xray)" ]; then
+			elif [ -n "$has_xray" ]; then
 				uci -q set "$NAME.$section.type=v2ray"
 				uci -q set "$NAME.$section.v2ray_protocol=shadowsocks"
 				changed=1
 			fi
 		elif [ "$type" = "v2ray" ] && [ "$v2ray_protocol" = "shadowsocks" ]; then
-			if [ -n "$(first_type mihomo)" ]; then
+			if [ -n "$has_mihomo" ]; then
 				uci -q set "$NAME.$section.type=ss"
 				uci -q delete "$NAME.$section.v2ray_protocol"
 				changed=1
@@ -1272,7 +1280,8 @@ normalize_xray_protocol_nodes() {
 		if [ "$type" = "anytls" ]; then
 			uci -q set "$NAME.$section.type=v2ray"
 			uci -q set "$NAME.$section.v2ray_protocol=anytls"
-			[ -n "$(uci_get_by_name "$section" tls)" ] || uci -q set "$NAME.$section.tls=1"
+			config_get tls "$section" tls
+			[ -n "$tls" ] || uci -q set "$NAME.$section.tls=1"
 			changed=1
 		fi
 		if [ "$type" = "hysteria2" ]; then
@@ -1294,7 +1303,9 @@ normalize_xray_protocol_nodes() {
 	subscribe_sid="$(uci_get_by_cfgid server_subscribe)"
 	if [ -n "$subscribe_sid" ]; then
 		for key in xray_hy2_type xray_tj_type ss_type; do
-			if uci -q get "$NAME.$subscribe_sid.$key" >/dev/null; then
+			local old_val=""
+			config_get old_val "$subscribe_sid" "$key"
+			if [ -n "$old_val" ]; then
 				uci -q delete "$NAME.$subscribe_sid.$key"
 				changed=1
 			fi
@@ -3115,9 +3126,8 @@ start_rules() {
 		-m "$(uci_get_by_type access_control Interface)" \
 		-D "$proxyport" \
 		$(get_arg_out) $(gfwmode) $ARG_UDP $ARG_UDP_RULES $ARG_A || return $?
-	/usr/share/shadowsocksr/gfw2ipset.sh
 
-	return $?
+	return 0
 }
 
 start() {
@@ -3172,6 +3182,7 @@ start() {
 		if [ "$USE_TABLES" = "nftables" ]; then
 			/usr/bin/ssr-rules -P >/dev/null 2>&1
 		fi
+		/usr/share/shadowsocksr/gfw2ipset.sh
 		# Restore dynamic DNS ipsets after rules creation (never overwrite static china/blacklist/whitelist CIDR sets)
 		if [ "$USE_TABLES" = "iptables" ]; then
 			local restore_sets="gfwlist blacklist_domain whitelist_domain"
@@ -3362,10 +3373,19 @@ stop() {
 		ps_list | grep -v "grep" | grep "sleep 0000" | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1 &
 		(
 			# Graceful kill first, so programs have the chance to stop its subprocesses
-			ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}' | xargs kill >/dev/null 2>&1
-			sleep 3s
-			# Force kill hanged programs
-			ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}' | xargs kill -9 >/dev/null 2>&1
+			pids=$(ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}')
+			if [ -n "$pids" ]; then
+				echo "$pids" | xargs kill >/dev/null 2>&1
+				i=0
+				while [ "$i" -lt 3 ]; do
+					pids=$(ps_list | grep -v "grep" | grep "$TMP_PATH" | awk '{print $1}')
+					[ -z "$pids" ] && break
+					sleep 1
+					i=$((i + 1))
+				done
+				# Force kill hanged programs
+				[ -n "$pids" ] && echo "$pids" | xargs kill -9 >/dev/null 2>&1
+			fi
 		)
 	killall -q -9 v2ray-plugin obfs-local xray-plugin shadow-tls
 	rm -f /var/lock/ssr-monitor.lock

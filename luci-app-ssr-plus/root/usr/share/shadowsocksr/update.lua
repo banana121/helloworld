@@ -254,7 +254,7 @@ local function update(url, file, type, file2)
 				log("你已经是最新数据，无需更新！")
 			end
 		else
-			icount = tonumber(luci.sys.exec("wc -l < " .. luci.util.shellquote(tmp_file) .. " 2>/dev/null"):gsub("%s+", "")) or 0
+			icount = tonumber(((luci.sys.exec("wc -l < " .. luci.util.shellquote(tmp_file) .. " 2>/dev/null") or ""):gsub("%s+", ""))) or 0
 			local dir1 = file:match("^(.+)/[^/]+$")
 			if dir1 then nixio.fs.mkdirr(dir1) end
 			luci.sys.call("cp -f " .. luci.util.shellquote(tmp_file) .. " " .. luci.util.shellquote(file))

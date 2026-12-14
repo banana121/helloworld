@@ -71,15 +71,42 @@ idn_line() {
 #   - || [ -n "$line" ] 保证末行无换行符时也被处理
 process_list_file() {
 	local list_file="$1"
+	local skip_file="$CLEAN_DIR/skip.$$"
+	local skipped
 	[ -s "$list_file" ] || return 0
-	sed -e 's/\r//g' \
-	    -e 's/[[:space:]]*#.*$//' \
-	    -e 's/^[[:space:]]*//' \
-	    -e 's/[[:space:]]*$//' \
-	    -e '/^$/d' "$list_file" |
-	while IFS= read -r line || [ -n "$line" ]; do
-		idn_line "$line"
-	done
+	if [ "$HAVE_IDN2" = "1" ]; then
+		sed -e 's/\r//g' \
+		    -e 's/[[:space:]]*#.*$//' \
+		    -e 's/^[[:space:]]*//' \
+		    -e 's/[[:space:]]*$//' \
+		    -e '/^$/d' "$list_file" |
+		while IFS= read -r line || [ -n "$line" ]; do
+			idn_line "$line"
+		done
+		return 0
+	fi
+
+	# Fast single-pass ASCII clean when idn2 is unavailable
+	: > "$skip_file"
+	LC_ALL=C awk -v skip_file="$skip_file" '
+	{
+		gsub(/\r/, "")
+		sub(/[[:space:]]*#.*$/, "")
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+		if ($0 == "") next
+		if ($0 ~ /[^ -~]/) {
+			print $0 >> skip_file
+			next
+		}
+		print
+	}
+	' "$list_file"
+	if [ -s "$skip_file" ]; then
+		while IFS= read -r skipped || [ -n "$skipped" ]; do
+			echolog "gfw2ipset: SKIP non-ASCII domain '$skipped' (idn2 not installed, would cause dnsmasq to fail)"
+		done < "$skip_file"
+	fi
+	rm -f "$skip_file"
 }
 
 [ -n "$TMP_DNSMASQ_PATH" ] || {
@@ -161,69 +188,56 @@ if ipv6_enabled; then
 	fi
 fi
 
-cp -rf /etc/ssrplus/gfw_list.conf "$TMP_DNSMASQ_PATH/"
-cp -rf /etc/ssrplus/gfw_base.conf "$TMP_DNSMASQ_PATH/"
+combined_filter="$CLEAN_DIR/combined_filter.list"
+cat "$blacklist_clean" "$whitelist_clean" "$denylist_clean" 2>/dev/null > "$combined_filter"
 
+# ============================================================
+# 单次 awk 完成 gfw_list.conf / gfw_base.conf 的 nftset/ipset 转换与用户列表过滤
+# ============================================================
 for conf_file in gfw_base.conf gfw_list.conf; do
-	conf="$TMP_DNSMASQ_PATH/$conf_file"
-	[ -f "$conf" ] || continue
-
-	if [ "$run_mode" = "gfw" ]; then
-		if [ "$nft_support" = "1" ]; then
-			# gfw + nft：ipset → nftset（含 IPv6 集合）
-			sed -i "s|^ipset=/\\([^/]*\\)/gfwlist$|nftset=/\\1/$gfw_set|" "$conf"
-		elif [ "$nft_support" = "0" ]; then
-			# gfw + iptables：替换为 gfwlist（可含 gfwlist6）
-			sed -i "s|^ipset=/\\([^/]*\\)/gfwlist$|ipset=/\\1/$gfw_ipt_set|" "$conf"
-		fi
-	else
-		# 非 gfw：无条件清理所有分流引用
-		sed -i '/^[[:space:]]*\(ipset=\|nftset=\)/d' "$conf"
-	fi
-done
-
-# ============================================================
-# 从 gfw_list.conf / gfw_base.conf 中过滤掉用户列表中的域名
-# ============================================================
-filter_gfw_by_list() {
-	local list="$1"
-	[ -s "$list" ] || return 0
-	for target_file in "$TMP_DNSMASQ_PATH/gfw_list.conf" "$TMP_DNSMASQ_PATH/gfw_base.conf"; do
-		[ -f "$target_file" ] || continue
-		tmp_file="$CLEAN_DIR/$(basename "$target_file").tmp"
-		awk -v list="$list" '
-		BEGIN {
+	src_conf="/etc/ssrplus/$conf_file"
+	dst_conf="$TMP_DNSMASQ_PATH/$conf_file"
+	[ -f "$src_conf" ] || continue
+	awk -v list="$combined_filter" \
+	    -v run_mode="$run_mode" \
+	    -v nft_support="$nft_support" \
+	    -v gfw_set="$gfw_set" \
+	    -v gfw_ipt_set="$gfw_ipt_set" '
+	BEGIN {
+		if (list != "") {
 			while ((getline line < list) > 0) {
 				gsub(/\r/, "", line)
 				if (line != "") {
 					domain[line] = 1
-					# 同时支持 *.domain
 					domain["*." line] = 1
 				}
 			}
 			close(list)
 		}
-		{
-			# 提取 server=/domain/xxx
-			if ($0 ~ /^server=\//) {
-				split($0, m, "/")
-				if (m[2] in domain) next
+	}
+	{
+		if (run_mode == "gfw") {
+			if (nft_support == "1") {
+				if ($0 ~ /^ipset=\/[^\/]*\/gfwlist$/) {
+					sub(/^ipset=\//, "nftset=/")
+					sub(/\/gfwlist$/, "/" gfw_set)
+				}
+			} else if (nft_support == "0") {
+				if ($0 ~ /^ipset=\/[^\/]*\/gfwlist$/) {
+					sub(/\/gfwlist$/, "/" gfw_ipt_set)
+				}
 			}
-			# 提取 ipset=/domain/xxx
-			if ($0 ~ /^(ipset|nftset)=\//) {
-				split($0, m, "/")
-				if (m[2] in domain) next
-			}
-			print
+		} else {
+			if ($0 ~ /^[[:space:]]*(ipset=|nftset=)/) next
 		}
-		' "$target_file" > "$tmp_file"
-		mv "$tmp_file" "$target_file"
-	done
-}
-
-filter_gfw_by_list "$blacklist_clean"
-filter_gfw_by_list "$whitelist_clean"
-filter_gfw_by_list "$denylist_clean"
+		if ($0 ~ /^(server|ipset|nftset)=\//) {
+			split($0, m, "/")
+			if (m[2] in domain) next
+		}
+		print
+	}
+	' "$src_conf" > "$dst_conf"
+done
 
 # ============================================================
 # 生成 blacklist_forward.conf / whitelist_forward.conf / denylist.conf
@@ -243,34 +257,30 @@ sed -e "s/.*/address=\/&\//" "$denylist_clean" > "$TMP_DNSMASQ_PATH/denylist.con
 # ad.conf 过滤
 # ============================================================
 if [ "$(uci_get_by_type global adblock 0)" = "1" ]; then
-	cp -f /etc/ssrplus/ad.conf "$TMP_DNSMASQ_PATH/"
-	if [ -f "$TMP_DNSMASQ_PATH/ad.conf" ]; then
-		for list in "$blacklist_clean" "$whitelist_clean" "$denylist_clean"; do
-			[ -s "$list" ] || continue
-			tmp_file="$CLEAN_DIR/ad.conf.tmp"
-			awk -v list="$list" '
+	if [ -f /etc/ssrplus/ad.conf ]; then
+		if [ -s "$combined_filter" ]; then
+			awk -v list="$combined_filter" '
 			BEGIN {
 				while ((getline line < list) > 0) {
 					gsub(/\r/, "", line)
 					if (line != "") {
 						domain[line] = 1
-						# 支持泛域名
 						domain["*." line] = 1
 					}
 				}
 				close(list)
 			}
 			{
-				keep = 1
 				if ($0 ~ /^(server|ipset|nftset|address)=\//) {
 					split($0, m, "/")
-					if (m[2] in domain) keep = 0
+					if (m[2] in domain) next
 				}
-				if (keep) print
+				print
 			}
-			' "$TMP_DNSMASQ_PATH/ad.conf" > "$tmp_file"
-			mv "$tmp_file" "$TMP_DNSMASQ_PATH/ad.conf"
-		done
+			' /etc/ssrplus/ad.conf > "$TMP_DNSMASQ_PATH/ad.conf"
+		else
+			cp -f /etc/ssrplus/ad.conf "$TMP_DNSMASQ_PATH/"
+		fi
 	fi
 else
 	rm -f "$TMP_DNSMASQ_PATH/ad.conf"

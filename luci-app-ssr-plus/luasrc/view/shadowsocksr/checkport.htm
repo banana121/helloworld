@@ -4,7 +4,6 @@
 	{
 		btn.disabled = true;
 		btn.value    = '<%:Check...%>';
-		var xhr = new XMLHttpRequest();
 		var done = false;
 		function finish(rv, err) {
 			if (done) return;
@@ -20,7 +19,13 @@
 			btn.disabled = false;
 			btn.value    = '<%:Check Server%>';
 		}
-		xhr.open('GET', '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "checkport")%>?_t=' + Date.now(), true);
+		var url = '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "checkport")%>';
+		if (window.ssrXHR && typeof window.ssrXHR.get === 'function') {
+			window.ssrXHR.get(url, { _t: Date.now() }, function(x, rv) { finish(rv, x && x.status ? ('HTTP ' + x.status) : null); }, 90000);
+			return false;
+		}
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', url + '?_t=' + Date.now(), true);
 		xhr.withCredentials = true;
 		xhr.timeout = 90000;
 		xhr.onload = function() {

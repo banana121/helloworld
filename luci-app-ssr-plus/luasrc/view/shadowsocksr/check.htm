@@ -4,7 +4,6 @@
 	{
 		btn.disabled = true;
 		btn.value    = '<%:Check...%>';
-		var xhr = new XMLHttpRequest();
 		var done = false;
 		function finish(rv) {
 			if (done) return;
@@ -20,7 +19,13 @@
 			btn.disabled = false;
 			btn.value    = '<%:Check Connect%>';
 		}
-		xhr.open('GET', '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "check")%>?set=' + encodeURIComponent(urlname) + '&_t=' + Date.now(), true);
+		var url = '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "check")%>';
+		if (window.ssrXHR && typeof window.ssrXHR.get === 'function') {
+			window.ssrXHR.get(url, { set: urlname, _t: Date.now() }, function(x, rv) { finish(rv); }, 20000);
+			return false;
+		}
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', url + '?set=' + encodeURIComponent(urlname) + '&_t=' + Date.now(), true);
 		xhr.withCredentials = true;
 		xhr.timeout = 20000;
 		xhr.onload = function() {

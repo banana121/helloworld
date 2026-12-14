@@ -4,7 +4,6 @@
 	{
 		btn.disabled = true;
 		btn.value = '<%:Refresh...%> ';
-		var xhr = new XMLHttpRequest();
 		var done = false;
 		function finish(rv) {
 			if (done) return;
@@ -27,7 +26,13 @@
 			btn.disabled = false;
 			btn.value    = '<%:Refresh Data%>';
 		}
-		xhr.open('GET', '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "refresh")%>?set=' + encodeURIComponent(dataname) + '&_t=' + Date.now(), true);
+		var url = '<%=luci.dispatcher.build_url("admin", "services", "shadowsocksr", "refresh")%>';
+		if (window.ssrXHR && typeof window.ssrXHR.get === 'function') {
+			window.ssrXHR.get(url, { set: dataname, _t: Date.now() }, function(x, rv) { finish(rv); }, 85000);
+			return false;
+		}
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', url + '?set=' + encodeURIComponent(dataname) + '&_t=' + Date.now(), true);
 		xhr.withCredentials = true;
 		xhr.timeout = 85000;
 		xhr.onload = function() {

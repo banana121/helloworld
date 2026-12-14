@@ -713,6 +713,7 @@ function index()
 	entry({"admin", "services", "shadowsocksr", "get_log"}, call("get_log")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "clear_log"}, call("clear_log")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "run"}, call("act_status")).leaf = true
+	entry({"admin", "services", "shadowsocksr", "status_info"}, call("act_status_info")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "ping"}, call("act_ping")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "ping_batch"}, call("act_ping_batch")).leaf = true
 	entry({"admin", "services", "shadowsocksr", "save_order"}, call("save_order")).leaf = true
@@ -1208,6 +1209,116 @@ function act_status()
 	end
 	luci.http.prepare_content("application/json")
 	luci.http.write_json(e)
+end
+
+function act_status_info()
+	local process_list = luci.sys.exec("busybox ps -w 2>/dev/null || busybox ps") or ""
+	local global_server = uci:get_first("shadowsocksr", "global", "global_server", "nil")
+	local global_type = global_server ~= "nil" and (uci:get("shadowsocksr", global_server, "type") or "") or ""
+	local global_socks_enabled = uci:get_first("shadowsocksr", "socks5_proxy", "enabled", "0") == "1"
+	local global_socks_server = uci:get_first("shadowsocksr", "socks5_proxy", "server", "nil")
+	local global_http_enabled = uci:get_first("shadowsocksr", "http_proxy", "enabled", "0") == "1"
+	local has_3proxy = nixio.fs.access("/usr/bin/3proxy") or nixio.fs.access("/usr/libexec/3proxy") or nixio.fs.access("/bin/3proxy")
+	local pdnsd_mode = uci:get_first("shadowsocksr", "global", "pdnsd_enable", "0")
+
+	local redir_run = false
+	local reudp_run = false
+	local sock5_run = false
+	local http_run = false
+	local server_run = false
+	local kcptun_run = false
+	local pdnsd_run = false
+
+	if process_list:find("udp.only.ssr.reudp") then
+		reudp_run = true
+	end
+	if process_list:find("tcp.only.ssr.retcp") then
+		redir_run = true
+	end
+	if process_list:find("tcp.udp.ssr.local") then
+		sock5_run = true
+	end
+	if has_3proxy and process_list:find("3proxy%-ssr%-http%.cfg") then
+		http_run = true
+	end
+	if process_list:find("tcp.udp.ssr.retcp") then
+		redir_run = true
+		reudp_run = true
+	end
+	if process_list:find("local.ssr.retcp") then
+		redir_run = true
+		sock5_run = true
+	end
+	if process_list:find("local.udp.ssr.retcp") then
+		reudp_run = true
+		redir_run = true
+		sock5_run = true
+	end
+	if global_type == "socks5" and process_list:find("ipt2socks") then
+		if process_list:find("%-T") or process_list:find("%-%-tcp%-only") then
+			redir_run = true
+		end
+		if process_list:find("%-U") or process_list:find("%-%-udp%-only") then
+			reudp_run = true
+		end
+		if global_socks_enabled and (global_socks_server == "same" or global_socks_server == global_server) then
+			sock5_run = true
+		end
+	end
+	if (global_type == "clash" or global_type == "v2ray" or global_type == "tuic" or global_type == "ss" or global_type == "ss-rust")
+		and process_list:find("ssr%-retcp") then
+		redir_run = true
+		reudp_run = true
+		if global_socks_enabled and (global_socks_server == "same" or global_socks_server == global_server) then
+			sock5_run = true
+		end
+	end
+	if (global_type == "clash" or global_type == "v2ray" or global_type == "tuic" or global_type == "ss" or global_type == "ss-rust")
+		and process_list:find("mihomo")
+		and (process_list:find("/clash%-") or process_list:find("/v2ray%-") or process_list:find("/tuic%-") or process_list:find("/ss%-")) then
+		redir_run = true
+		reudp_run = true
+		if global_socks_enabled and (global_socks_server == "same" or global_socks_server == global_server) then
+			sock5_run = true
+		end
+	end
+	if has_3proxy and global_http_enabled and not http_run and process_list:find("3proxy%-ssr%-http%.cfg") then
+		http_run = true
+	end
+	if process_list:find("kcptun.client") then
+		kcptun_run = true
+	end
+	if process_list:find("ssr.server") or (process_list:find("mihomo") and process_list:find("/ss%-server%-")) then
+		server_run = true
+	end
+	if process_list:find("ssrplus/bin/dns2tcp")
+		or process_list:find("ssrplus/bin/mosdns")
+		or process_list:find("chinadns.*127.0.0.1.*5335") then
+		pdnsd_run = true
+	end
+	if pdnsd_mode == "7" and (global_type == "clash" or global_type == "v2ray" or global_type == "tuic" or global_type == "ss") and process_list:find("ssr%-retcp") then
+		pdnsd_run = true
+	end
+	if pdnsd_mode == "7" and global_type == "v2ray" and process_list:find("ssr%-retcp%.json") then
+		pdnsd_run = true
+	end
+
+	local restarting = false
+	if nixio.fs.access("/var/lock/ssrplus.lock") then
+		restarting = luci.sys.call("flock -n /var/lock/ssrplus.lock true >/dev/null 2>&1") ~= 0
+	end
+
+	luci.http.prepare_content("application/json")
+	luci.http.write_json({
+		redir_run = redir_run,
+		reudp_run = reudp_run,
+		pdnsd_run = pdnsd_run,
+		sock5_run = sock5_run,
+		http_run = http_run,
+		server_run = server_run,
+		kcptun_run = kcptun_run,
+		restarting = restarting
+	})
 end
 
 function clash_panel()
