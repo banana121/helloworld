@@ -1,9 +1,60 @@
 <style type="text/css">
-	[data-page="admin-services-shadowsocksr-control"] .cbi-section-node-tabbed {
-		min-height: 20rem;
-	}
-
+	[data-page="admin-services-shadowsocksr-control"] .cbi-section-node-tabbed,
 	[data-page="admin-services-shadowsocksr-control"] .cbi-tabcontainer[data-tab-active="true"] {
 		min-height: 20rem;
 	}
 </style>
+
+<script type="text/javascript">
+(function() {
+	"use strict";
+
+	function activate() {
+		var m = location.search.match(/(?:^|[?&])tab=([^&]*)/);
+		var name = m && m[1] ? m[1].replace(/\+/g, " ") : location.hash.slice(1);
+
+		if (!name) return true;
+		try { name = decodeURIComponent(name); } catch (e) { return false; }
+
+		var root = document.querySelector('[data-page="admin-services-shadowsocksr-control"]');
+		if (!root) return false;
+
+		var tabs = root.querySelectorAll(".cbi-tabmenu li[data-tab]");
+		for (var i = 0; i < tabs.length; i++) {
+			var tab = tabs[i];
+			if (tab.getAttribute("data-tab") !== name) continue;
+
+			if (!tab.classList.contains("cbi-tab")) {
+				var link = tab.querySelector("a");
+				if (!link) return false;
+				link.click();
+			}
+			return tab.classList.contains("cbi-tab");
+		}
+		return false;
+	}
+
+	function activateTab() {
+		if (activate()) return;
+
+		var observer = new MutationObserver(function() {
+			if (activate()) {
+				observer.disconnect();
+				window.clearTimeout(timer);
+			}
+		});
+		observer.observe(document.documentElement, {
+			childList: true,
+			subtree: true
+		});
+		var timer = window.setTimeout(function() {
+			observer.disconnect();
+		}, 5000);
+	}
+
+	if (document.readyState === "loading")
+		document.addEventListener("DOMContentLoaded", activateTab, { once: true });
+	else
+		activateTab();
+})();
+</script>

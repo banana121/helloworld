@@ -5,6 +5,7 @@ set -u
 XRAY_RELEASE_PAGE="https://github.com/XTLS/Xray-core/releases/latest"
 MIHOMO_RELEASE_PAGE="https://github.com/MetaCubeX/mihomo/releases/latest"
 NAIVEPROXY_RELEASE_API="https://api.github.com/repos/klzgrad/naiveproxy/releases/latest"
+# NOTE: change back to fw876/helloworld before merging to upstream
 HELLOWORLD_RELEASE_API="https://api.github.com/repos/zxlhhyccc/helloworld/releases/latest"
 XRAY_BINARY="/usr/bin/xray"
 MIHOMO_BINARY="/usr/bin/mihomo"
@@ -73,13 +74,8 @@ mirror_wrap_url() {
 			printf 'https://ghfast.top/%s' "$raw_url"
 			;;
 		jsdelivr)
+			# jsDelivr serves git repo/branch files (e.g. geo @release branches), not GitHub Release Assets.
 			case "$raw_url" in
-				https://github.com/XTLS/Xray-core/releases/download/*)
-					printf '%s' "$raw_url" | sed 's#https://github.com/XTLS/Xray-core/releases/download/\(v[^/]*\)/\(.*\)#https://fastly.jsdelivr.net/gh/XTLS/Xray-core@\1/\2#'
-					;;
-				https://github.com/MetaCubeX/mihomo/releases/download/*)
-					printf '%s' "$raw_url" | sed 's#https://github.com/MetaCubeX/mihomo/releases/download/\(v[^/]*\)/\(.*\)#https://fastly.jsdelivr.net/gh/MetaCubeX/mihomo@\1/\2#'
-					;;
 				https://github.com/Loyalsoldier/geoip/releases/download/*)
 					printf '%s' "$raw_url" | sed 's#https://github.com/Loyalsoldier/geoip/releases/download/\([^/]*\)/\(.*\)#https://testingcf.jsdelivr.net/gh/Loyalsoldier/geoip@release/\2#'
 					;;
@@ -101,7 +97,7 @@ mirror_wrap_url() {
 }
 
 version_gt() {
-	local left right first
+	local left right
 
 	left="$(trim_version "${1:-}")"
 	right="$(trim_version "${2:-}")"
@@ -110,8 +106,22 @@ version_gt() {
 	[ -n "$right" ] || return 1
 	[ "$left" = "$right" ] && return 1
 
-	first="$(printf '%s\n%s\n' "$left" "$right" | sort -V | tail -n 1)"
-	[ "$first" = "$left" ]
+	awk -v a="$left" -v b="$right" '
+	BEGIN {
+		na = split(a, pa, /[^0-9A-Za-z]+/)
+		nb = split(b, pb, /[^0-9A-Za-z]+/)
+		n = (na > nb) ? na : nb
+		for (i = 1; i <= n; i++) {
+			va = (i <= na) ? pa[i] : "0"
+			vb = (i <= nb) ? pb[i] : "0"
+			if (va == vb) continue
+			if (va ~ /^[0-9]+$/ && vb ~ /^[0-9]+$/) {
+				exit ((va + 0) > (vb + 0) ? 0 : 1)
+			}
+			exit (va > vb ? 0 : 1)
+		}
+		exit 1
+	}'
 }
 
 naiveproxy_versions_equal() {
@@ -204,10 +214,13 @@ get_xray_current_version() {
 }
 
 get_mihomo_current_version() {
-	local binary
+	local binary line ver
 
 	binary="$(find_mihomo_binary)" || return 1
-	"$binary" -v 2>/dev/null | sed -n 's/.* v\([0-9][0-9.]*\).*/\1/p' | sed -n '1p'
+	line="$("$binary" -v 2>/dev/null | sed -n '1p')"
+	ver="$(printf '%s\n' "$line" | sed -nE 's/.*[[:space:]]v([0-9][0-9A-Za-z._-]*).*/\1/p')"
+	[ -n "$ver" ] || ver="$(printf '%s\n' "$line" | sed -nE 's/.*[[:space:]]((alpha|beta)[0-9A-Za-z._-]*).*/\1/p')"
+	printf '%s' "$ver"
 	return 0
 }
 
@@ -257,6 +270,9 @@ map_xray_asset() {
 		loongarch64*|loong64*)
 			printf '%s' 'Xray-linux-loong64.zip'
 			;;
+		powerpc64le*|ppc64le*)
+			printf '%s' 'Xray-linux-ppc64le.zip'
+			;;
 		powerpc64*|ppc64*)
 			printf '%s' 'Xray-linux-ppc64.zip'
 			;;
@@ -273,13 +289,67 @@ require_cmd() {
 	command -v "$1" >/dev/null 2>&1
 }
 
+busybox_has_applet() {
+	require_cmd busybox && busybox --list 2>/dev/null | grep -qx "$1"
+}
+
+is_safe_filename() {
+	local name="${1:-}"
+	case "$name" in
+		""|.|..|-*|*/*|*..*)
+			return 1
+			;;
+	esac
+	return 0
+}
+
+validate_archive_entries() {
+	local entry
+	local count=0
+	while IFS= read -r entry; do
+		[ -n "$entry" ] || continue
+		count=$((count + 1))
+		case "$entry" in
+			/*|..|../*|*/..|*/../*)
+				return 1
+				;;
+		esac
+	done
+	[ "$count" -gt 0 ]
+}
+
+validate_zip_archive() {
+	local zip_file="$1"
+	local entries
+
+	if require_cmd unzip; then
+		if entries="$(unzip -Z1 "$zip_file" 2>/dev/null)"; then
+			printf '%s\n' "$entries" | validate_archive_entries
+			return $?
+		fi
+		entries="$(unzip -l "$zip_file" 2>/dev/null)" || return 1
+	elif busybox_has_applet unzip; then
+		entries="$(busybox unzip -l "$zip_file" 2>/dev/null)" || return 1
+	else
+		return 1
+	fi
+
+	printf '%s\n' "$entries" | awk '
+		/^[[:space:]]*-+/ { sep++; next }
+		sep == 1 && NF >= 4 {
+			sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "")
+			print
+		}
+	' | validate_archive_entries
+}
+
 select_unzip_cmd() {
 	if require_cmd unzip; then
 		printf '%s' 'unzip -oq'
 		return 0
 	fi
 
-	if busybox unzip >/dev/null 2>&1; then
+	if busybox_has_applet unzip; then
 		printf '%s' 'busybox unzip -o'
 		return 0
 	fi
@@ -293,7 +363,7 @@ select_gzip_cmd() {
 		return 0
 	fi
 
-	if busybox gzip >/dev/null 2>&1; then
+	if busybox_has_applet gzip; then
 		printf '%s' 'busybox gzip -dc'
 		return 0
 	fi
@@ -307,8 +377,18 @@ select_xz_cmd() {
 		return 0
 	fi
 
-	if busybox xz >/dev/null 2>&1; then
+	if busybox_has_applet xz; then
 		printf '%s' 'busybox xz -dc'
+		return 0
+	fi
+
+	if require_cmd unxz; then
+		printf '%s' 'unxz -c'
+		return 0
+	fi
+
+	if busybox_has_applet unxz; then
+		printf '%s' 'busybox unxz -c'
 		return 0
 	fi
 
@@ -321,7 +401,7 @@ select_tar_cmd() {
 		return 0
 	fi
 
-	if busybox tar --help >/dev/null 2>&1; then
+	if busybox_has_applet tar; then
 		printf '%s' 'busybox tar'
 		return 0
 	fi
@@ -349,10 +429,10 @@ curl_effective_url() {
 	local headers=""
 	local location=""
 
-	headers="$(curl -kfsSI --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' "$target" 2>/dev/null || true)"
+	headers="$(curl -fsSI --http1.1 --connect-timeout 10 --max-time 20 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' "$target" 2>/dev/null || true)"
 	location="$(printf '%s\n' "$headers" | sed -n 's/^[Ll]ocation:[[:space:]]*//p' | sed 's/\r$//' | sed 's/[[:space:]]\+\[following\]$//' | sed -n '1p')"
 	[ -n "$location" ] && effective="$location"
-	[ -n "$effective" ] || effective="$(curl -kfsSL --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o /dev/null -w '%{url_effective}' "$target" 2>/dev/null || true)"
+	[ -n "$effective" ] || effective="$(curl -fsSL --http1.1 --connect-timeout 10 --max-time 20 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o /dev/null -w '%{url_effective}' "$target" 2>/dev/null || true)"
 	[ -n "$effective" ] || return 1
 
 	printf '%s' "$effective"
@@ -363,7 +443,7 @@ wget_effective_url() {
 	local wget_cmd output location
 
 	wget_cmd="$(select_wget_cmd)" || return 1
-	output="$($wget_cmd --server-response --max-redirect=0 --spider --timeout=20 --tries=3 --no-check-certificate "$target" 2>&1 || true)"
+	output="$($wget_cmd --server-response --max-redirect=0 --spider --timeout=20 --tries=3 "$target" 2>&1 || true)"
 	location="$(printf '%s\n' "$output" | sed -n 's/^[Ll]ocation:[[:space:]]*//p' | sed 's/\r$//' | sed 's/[[:space:]]\+\[following\]$//' | sed -n '1p')"
 
 	if [ -n "$location" ]; then
@@ -389,12 +469,12 @@ fetch_text() {
 	local url="$1"
 	local wget_cmd
 
-	if curl -kfsSL --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null; then
+	if curl -fsSL --http1.1 --connect-timeout 10 --max-time 25 --retry 2 -A 'curl/8.0' -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null; then
 		return 0
 	fi
 
 	wget_cmd="$(select_wget_cmd)" || return 1
-	"$wget_cmd" --header='Accept: application/vnd.github+json' --timeout=20 --tries=3 --no-check-certificate -O - "$url" 2>/dev/null
+	"$wget_cmd" --header='Accept: application/vnd.github+json' --timeout=20 --tries=3 -O - "$url" 2>/dev/null
 }
 
 download_file() {
@@ -402,12 +482,12 @@ download_file() {
 	local output="$2"
 	local wget_cmd
 
-	if curl -kfsSL --http1.1 --connect-timeout 10 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o "$output" "$url" 2>/dev/null; then
+	if curl -fsSL --http1.1 --connect-timeout 10 --max-time 120 --retry 2 -A 'curl/8.0' -H 'Accept-Encoding: identity' -o "$output" "$url" 2>/dev/null; then
 		return 0
 	fi
 
 	wget_cmd="$(select_wget_cmd)" || return 1
-	"$wget_cmd" --no-check-certificate --timeout=20 --tries=3 -O "$output" "$url" >/dev/null 2>&1
+	"$wget_cmd" --timeout=20 --tries=3 -O "$output" "$url" >/dev/null 2>&1
 }
 
 store_geo_version() {
@@ -1357,9 +1437,10 @@ get_mainprogram_latest_info() {
 	release_json="$(fetch_text "$HELLOWORLD_RELEASE_API")" || return 3
 	tag="$(printf '%s\n' "$release_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')"
 	[ -n "$tag" ] || return 3
-	asset_list="$(printf '%s\n' "$release_json" | sed -n 's/.*"name":[[:space:]]*"\([^"]*\.\(ipk\|apk\)\)".*/\1/p')"
+	asset_list="$(printf '%s\n' "$release_json" | sed -nE 's/.*"name":[[:space:]]*"([^"]*\.(ipk|apk))".*/\1/p')"
 	asset="$(select_mainprogram_asset "$asset_list" "$pm")" || return 4
 	version="$(mainprogram_asset_version "$asset" 2>/dev/null || trim_version "$tag")"
+	# NOTE: change back to fw876/helloworld before merging to upstream
 	url="$(mirror_wrap_url "https://github.com/zxlhhyccc/helloworld/releases/download/$tag/$asset")"
 
 	log_kv package_manager "$pm"
@@ -1474,6 +1555,11 @@ mainprogram_upgrade() {
 	download_url="$(printf '%s\n' "$latest_output" | sed -n 's/^download_url=//p' | sed -n '1p')"
 	package_manager="$(printf '%s\n' "$latest_output" | sed -n 's/^package_manager=//p' | sed -n '1p')"
 	asset="$(printf '%s\n' "$latest_output" | sed -n 's/^asset=//p' | sed -n '1p')"
+	if ! is_safe_filename "$asset"; then
+		log_kv success 0
+		log_kv message 'Invalid asset filename'
+		return 0
+	fi
 	current_before="$(get_mainprogram_current_version "$package_manager" 2>/dev/null || true)"
 
 	tmp_dir="$(mktemp -d /tmp/ssrplus-mainprogram.XXXXXX)"
@@ -1781,7 +1867,13 @@ xray_upgrade() {
 		return 0
 	fi
 
-	if ! sh -c "$unzip_cmd \"$zip_file\" -d \"$tmp_dir\" >/dev/null 2>&1"; then
+	if ! validate_zip_archive "$zip_file"; then
+		log_kv success 0
+		log_kv message 'Unsafe archive path detected'
+		return 0
+	fi
+
+	if ! $unzip_cmd "$zip_file" -d "$tmp_dir" >/dev/null 2>&1; then
 		log_kv success 0
 		log_kv message 'Extract failed'
 		return 0
@@ -1887,7 +1979,7 @@ mihomo_upgrade() {
 		return 0
 	fi
 
-	if ! sh -c "$gzip_cmd \"$gz_file\" > \"$extracted_binary\""; then
+	if ! $gzip_cmd "$gz_file" > "$extracted_binary" 2>/dev/null; then
 		log_kv success 0
 		log_kv message 'Extract failed'
 		return 0
@@ -1943,7 +2035,7 @@ mihomo_upgrade() {
 }
 
 naiveproxy_upgrade() {
-	local latest_output latest_rc latest_version download_url tmp_dir archive_file xz_cmd tar_cmd backup_file current_before current_after target_binary extracted_binary
+	local latest_output latest_rc latest_version download_url tmp_dir archive_file tar_file xz_cmd tar_cmd backup_file current_before current_after target_binary extracted_binary
 
 	latest_output="$(get_naiveproxy_latest_info 2>/dev/null)"
 	latest_rc=$?
@@ -1972,7 +2064,7 @@ naiveproxy_upgrade() {
 	latest_version="$(printf '%s\n' "$latest_output" | sed -n 's/^latest_version=//p' | sed -n '1p')"
 	download_url="$(printf '%s\n' "$latest_output" | sed -n 's/^download_url=//p' | sed -n '1p')"
 	current_before="$(get_naiveproxy_current_version 2>/dev/null || true)"
-	if [ -n "$current_before" ] && ! version_gt "$latest_version" "$current_before"; then
+	if [ -n "$current_before" ] && { naiveproxy_versions_equal "$latest_version" "$current_before" || ! version_gt "$latest_version" "$current_before"; }; then
 		log_kv success 1
 		log_kv previous_version "$current_before"
 		log_kv current_version "$current_before"
@@ -1992,6 +2084,7 @@ naiveproxy_upgrade() {
 	fi
 
 	archive_file="$tmp_dir/naiveproxy.tar.xz"
+	tar_file="$tmp_dir/naiveproxy.tar"
 	backup_file="$tmp_dir/naive.backup"
 	extracted_binary=""
 
@@ -2009,7 +2102,19 @@ naiveproxy_upgrade() {
 		return 0
 	}
 
-	if ! sh -c "cd \"$tmp_dir/extract\" && $xz_cmd \"$archive_file\" | $tar_cmd -xf - >/dev/null 2>&1"; then
+	if ! $xz_cmd "$archive_file" > "$tar_file" 2>/dev/null || [ ! -s "$tar_file" ]; then
+		log_kv success 0
+		log_kv message 'Extract failed'
+		return 0
+	fi
+
+	if ! $tar_cmd -tf "$tar_file" 2>/dev/null | validate_archive_entries; then
+		log_kv success 0
+		log_kv message 'Unsafe archive path detected'
+		return 0
+	fi
+
+	if ! $tar_cmd -xf "$tar_file" -C "$tmp_dir/extract" >/dev/null 2>&1; then
 		log_kv success 0
 		log_kv message 'Extract failed'
 		return 0

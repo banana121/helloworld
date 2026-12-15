@@ -6,6 +6,7 @@ require "luci.model.uci"
 
 local command_cache = {}
 local ech_cache = {}
+local cached_fastest_dns = nil
 
 local ok_lyaml, lyaml = pcall(require, "lyaml")
 if not ok_lyaml then
@@ -80,7 +81,10 @@ local function dump_yaml(path, data)
 
 	rendered = quote_nameserver_policy_keys(rendered)
 
-	write_file(path, rendered)
+	local written, err = write_file(path, rendered)
+	if not written then
+		return nil, err or "write_failed"
+	end
 	return true
 end
 
@@ -177,7 +181,7 @@ local function force_udp_true(doc)
 	local count = 0
 	for _, proxy in ipairs(doc.proxies or {}) do
 		if type(proxy) == "table" then
-			if proxy.udp ~= true then
+			if proxy.udp == nil then
 				proxy.udp = true
 				count = count + 1
 			end
@@ -298,7 +302,9 @@ local function strip_runtime_conflicts(doc)
 	doc.authentication = nil
 	doc["allow-lan"] = nil
 	if type(doc.dns) == "table" then
+		doc.dns.listen = nil
 		doc.dns["fake-ip-range"] = nil
+		doc.dns["fake-ip-range6"] = nil
 		doc.dns["fake-ip-filter"] = nil
 	end
 end
@@ -329,7 +335,10 @@ local function apply_sniffer_config(doc, enable_fake_ip)
 		["parse-pure-ip"] = true
 	}
 
-	if not doc.sniffer then
+	if type(doc.sniffer) ~= "table" then
+		if doc.sniffer == false then
+			sniffer_config.enable = false
+		end
 		doc.sniffer = sniffer_config
 	else
 		if doc.sniffer.enable == nil then
@@ -338,13 +347,13 @@ local function apply_sniffer_config(doc, enable_fake_ip)
 		if doc.sniffer["override-destination"] == nil then
 			doc.sniffer["override-destination"] = true
 		end
-		if not doc.sniffer.sniff then
+		if type(doc.sniffer.sniff) ~= "table" then
 			doc.sniffer.sniff = sniffer_config.sniff
 		end
-		if not doc.sniffer["skip-domain"] then
+		if type(doc.sniffer["skip-domain"]) ~= "table" then
 			doc.sniffer["skip-domain"] = sniffer_config["skip-domain"]
 		end
-		if not doc.sniffer["force-domain"] then
+		if type(doc.sniffer["force-domain"]) ~= "table" then
 			doc.sniffer["force-domain"] = sniffer_config["force-domain"]
 		end
 		if doc.sniffer["force-dns-mapping"] == nil then
@@ -414,29 +423,58 @@ end
 
 -- ==================== 规则合并 ====================
 
-local function merge_rules_with_direct(existing_rules)
+local function resolve_default_match_target(doc)
+	if type(doc) == "table" and type(doc["proxy-groups"]) == "table" then
+		local first_select = nil
+		local first_group = nil
+		for _, group in ipairs(doc["proxy-groups"]) do
+			if type(group) == "table" and type(group.name) == "string" and group.name ~= "" then
+				if group.name == "PROXY" then
+					return "PROXY"
+				end
+				if not first_group then
+					first_group = group.name
+				end
+				if not first_select and tostring(group.type or ""):lower() == "select" then
+					first_select = group.name
+				end
+			end
+		end
+		if first_select then
+			return first_select
+		end
+		if first_group then
+			return first_group
+		end
+	end
+	return "DIRECT"
+end
+
+local function merge_rules_with_direct(existing_rules, doc)
 	local new_rules = {}
 	local existing_set = {}
 	local match_rule = nil
 
-	if existing_rules then
+	if type(existing_rules) == "table" then
 		for _, rule in ipairs(existing_rules) do
-			local clean_rule = rule:match("^%s*(.-)%s*$") or rule
+			if type(rule) == "string" then
+				local clean_rule = rule:match("^%s*(.-)%s*$") or rule
 
-			if clean_rule:upper():find("^MATCH,") then
-				if not match_rule then
-					match_rule = clean_rule
-				end
-			else
-				if not existing_set[clean_rule] and clean_rule ~= "" then
-					table.insert(new_rules, clean_rule)
-					existing_set[clean_rule] = true
+				if clean_rule:upper():find("^MATCH,") then
+					if not match_rule then
+						match_rule = clean_rule
+					end
+				else
+					if not existing_set[clean_rule] and clean_rule ~= "" then
+						table.insert(new_rules, clean_rule)
+						existing_set[clean_rule] = true
+					end
 				end
 			end
 		end
 	end
 
-	table.insert(new_rules, match_rule or "MATCH,PROXY")
+	table.insert(new_rules, match_rule or ("MATCH," .. resolve_default_match_target(doc)))
 
 	return new_rules
 end
@@ -476,37 +514,232 @@ local function load_list_file(file_path)
 	return #list > 0 and list or nil
 end
 
+-- ==================== 域名与 IP 校验辅助 ====================
+
+-- Strict DNS domain name validation.
+local function valid_dns_domain(domain)
+	if type(domain) ~= "string" or domain == "" or #domain > 253 then
+		return false
+	end
+
+	domain = domain:gsub("%.$", "")
+
+	if domain == "" then
+		return false
+	end
+
+	local total = 1
+
+	for label in (domain .. "."):gmatch("(.-)%.") do
+		if #label == 0 or #label > 63
+			or not label:match("^[%w%-]+$")
+			or label:match("^%-")
+			or label:match("%-$") then
+			return false
+		end
+
+		total = total + #label + 1
+	end
+
+	if total > 255 then
+		return false
+	end
+
+	return true
+end
+
+-- IPv4 dotted-quad validation. Rejects leading zeros.
+local function valid_ipv4(host)
+	if type(host) ~= "string" then
+		return false
+	end
+
+	local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	if not a then
+		return false
+	end
+
+	for _, v in ipairs({ a, b, c, d }) do
+		if #v > 1 and v:sub(1, 1) == "0" then
+			return false
+		end
+
+		local n = tonumber(v)
+		if not n or n > 255 then
+			return false
+		end
+	end
+
+	return true
+end
+
+-- IPv6 literal validation (standard hex notation, '::' compression).
+-- IPv4-embedded forms (::ffff:192.0.2.1) are not accepted.
+local function valid_ipv6(addr)
+	if type(addr) ~= "string" or addr == "" or #addr > 39 then
+		return false
+	end
+
+	if not addr:match("^[%x:]+$") or addr:find(":::", 1, true) then
+		return false
+	end
+
+	if (addr:sub(1, 1) == ":" and addr:sub(1, 2) ~= "::")
+		or (addr:sub(-1) == ":" and addr:sub(-2) ~= "::") then
+		return false
+	end
+
+	local double_pos = addr:find("::", 1, true)
+	local has_compression = double_pos ~= nil
+
+	if has_compression then
+		local _, count = addr:gsub("::", "")
+		if count ~= 1 then
+			return false
+		end
+	elseif addr:sub(1, 1) == ":" or addr:sub(-1) == ":" then
+		return false
+	end
+
+	local groups = {}
+
+	for group in addr:gmatch("[^:]+") do
+		if #group > 4 then
+			return false
+		end
+
+		groups[#groups + 1] = group
+	end
+
+	if has_compression then
+		return #groups < 8
+	end
+
+	return #groups == 8
+end
+
+-- Parse host and port from a DNS server string.
+-- Supported: 1.1.1.1, 1.1.1.1:5353, https://host/dns-query,
+-- tls://host, [::1]:5353, 2001:4860:4860::8888, https://[::1]/dns-query.
+local function parse_dns_server(dns_server)
+	if type(dns_server) ~= "string" or dns_server == "" then
+		return nil, nil
+	end
+
+	local rest = dns_server:gsub("^[a-zA-Z0-9%+%-%.]+://", "")
+	rest = rest:gsub("[/%?#].*$", "")
+
+	if rest == "" then
+		return nil, nil
+	end
+
+	local host, port
+
+	if rest:sub(1, 1) == "[" then
+		host, port = rest:match("^%[([^%]]+)%]:(%d+)$")
+		if not host then
+			host = rest:match("^%[([^%]]+)%]$")
+		end
+	elseif valid_ipv6(rest) then
+		host = rest
+	else
+		host, port = rest:match("^([^:]+):(%d+)$")
+		if not host then
+			host = rest:match("^([^:]+)$")
+		end
+	end
+
+	if not host or host == "" then
+		return nil, nil
+	end
+
+	return host, port
+end
+
+local function format_authority(host, port)
+	local formatted_host = host
+	if valid_ipv6(host) then
+		formatted_host = "[" .. host .. "]"
+	end
+	if port and port ~= "" then
+		return formatted_host .. ":" .. tostring(port)
+	end
+	return formatted_host
+end
+
 -- ==================== DNS 相关函数 ====================
 
 local function format_dns_server(proxy)
-	if not proxy or proxy == "" then
+	proxy = trim(proxy)
+	if proxy == "" then
 		return proxy
 	end
 
 	local scheme, rest = proxy:match("^([a-zA-Z0-9%+%-%.]+)://(.+)$")
 	if scheme then
 		scheme = scheme:lower()
+		local target, path = rest:match("^([^/%?#]+)(.*)$")
+		target = target or rest
+		path = path or ""
+		local host, port = parse_dns_server(target)
+
 		if scheme == "tls" or scheme == "dot" then
-			if not rest:match(":%d+$") then
-				rest = rest .. ":853"
+			if host then
+				return "tls://" .. format_authority(host, port or "853")
 			end
 			return "tls://" .. rest
-		elseif scheme == "https" or scheme == "doh" or scheme == "dohl" or scheme == "doq" or scheme == "doql" then
-			local host, path = rest:match("^([^/]+)(.*)$")
-			host = host or rest
-			path = path or ""
+		elseif scheme == "https" or scheme == "doh" then
 			if path == "" or path == "/" then
 				path = "/dns-query"
 			end
-			return "https://" .. host .. path
+			if host then
+				return "https://" .. format_authority(host, port) .. path
+			end
+			return "https://" .. target .. path
+		elseif scheme == "dohl" then
+			if path == "" or path == "/" then
+				path = "/dns-query"
+			end
+			if host then
+				return "dohl://" .. format_authority(host, port) .. path
+			end
+			return "dohl://" .. target .. path
+		elseif scheme == "quic" or scheme == "doq" or scheme == "doql" then
+			if host then
+				return scheme .. "://" .. format_authority(host, port or "853") .. path
+			end
+			return scheme .. "://" .. rest
 		elseif scheme == "tcp" or scheme == "udp" then
-			if not rest:match(":%d+$") then
-				rest = rest .. ":53"
+			if host then
+				return scheme .. "://" .. format_authority(host, port or "53")
 			end
 			return scheme .. "://" .. rest
 		else
 			return proxy
 		end
+	end
+
+	-- Bracketed IPv6 with optional port: [2001:4860:4860::8888]:53 or [2001:4860:4860::8888]
+	local bhost, bport = proxy:match("^%[([^%]]+)%]:(%d+)$")
+	if bhost and bport then
+		if bport == "853" then
+			return "tls://[" .. bhost .. "]:853"
+		elseif bport == "443" then
+			return "https://[" .. bhost .. "]/dns-query"
+		elseif bport == "53" then
+			return "[" .. bhost .. "]:53"
+		else
+			return "udp://[" .. bhost .. "]:" .. bport
+		end
+	end
+
+	if proxy:match("^%[([^%]]+)%]$") then
+		return proxy
+	end
+
+	-- Raw IPv6 without port (e.g. 2001:4860:4860::8888) — never treat final hex group as port
+	if valid_ipv6(proxy) then
+		return proxy
 	end
 
 	local host, port = proxy:match("^([^:]+):(%d+)$")
@@ -534,6 +767,10 @@ local function format_dns_server(proxy)
 end
 
 local function get_fastest_dns()
+	if cached_fastest_dns then
+		return clone_table(cached_fastest_dns)
+	end
+
 	local dns_list = {
 		"223.5.5.5", "119.29.29.29",
 		"114.114.114.114", "180.76.76.76",
@@ -610,7 +847,8 @@ local function get_fastest_dns()
 		end
 	end
 
-	return result
+	cached_fastest_dns = result
+	return clone_table(cached_fastest_dns)
 end
 
 local function get_forward_dns_list()
@@ -650,14 +888,56 @@ local function build_dns_upstreams()
 		table.insert(proxy_server_list, formatted)
 	end
 
-	table.insert(proxy_server_list, "https://cn.ali-oss.cn:44443/dns-query/6dafe708-d9d6-48cc-a768-e6ed3018a9ec")
-	table.insert(proxy_server_list, "https://hk.ali-oss.cn:44443/dns-query/6dafe708-d9d6-48cc-a768-e6ed3018a9ec")
-
 	return {
 		["respect-rules"] = true,
 		["nameserver"] = nameserver_list,
 		["proxy-server-nameserver"] = proxy_server_list
 	}
+end
+
+local function has_domain_dns_server(list)
+	if type(list) ~= "table" then
+		return false
+	end
+	for _, entry in ipairs(list) do
+		if type(entry) == "string" then
+			local host = parse_dns_server(entry)
+			if host and not valid_ipv4(host) and not valid_ipv6(host) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function file_nonempty(path)
+	if type(path) ~= "string" or path == "" then
+		return false
+	end
+	local st = nixio.fs.stat(path)
+	return st and st.type == "reg" and (tonumber(st.size) or 0) > 0
+end
+
+local function has_local_geosite(output_path)
+	local candidates = {
+		"/usr/share/v2ray/geosite.dat",
+		"/etc/openclash/GeoSite.dat",
+		"/etc/ssrplus/geosite.dat",
+		"/etc/ssrplus/GeoSite.dat",
+	}
+	if type(output_path) == "string" and output_path ~= "" then
+		local dir = output_path:match("^(.+)/[^/]+$")
+		if dir then
+			candidates[#candidates + 1] = dir .. "/geosite.dat"
+			candidates[#candidates + 1] = dir .. "/GeoSite.dat"
+		end
+	end
+	for _, p in ipairs(candidates) do
+		if file_nonempty(p) then
+			return true
+		end
+	end
+	return false
 end
 
 local function ipv6_enabled()
@@ -673,9 +953,12 @@ local function get_filter_aaaa()
 	return value
 end
 
-local function build_dns_section(dns_mode, user_dns)
+local function build_dns_section(dns_mode, user_dns, opts)
 	local result
 	local has_user_dns = type(user_dns) == "table" and next(user_dns)
+	local overlay_dns = type(opts) == "table" and type(opts.overlay_dns) == "table" and opts.overlay_dns or nil
+	local single_node = type(opts) == "table" and opts.single_node == true
+	local output_path = type(opts) == "table" and opts.output_path or nil
 	dns_mode = tostring(dns_mode or "0")
 
 	if not has_user_dns then
@@ -687,10 +970,15 @@ local function build_dns_section(dns_mode, user_dns)
 		result.enable = true
 	end
 
-	if enable_fake_ip == "1" then
+	local fake_ip_active = enable_fake_ip == "1"
+	if overlay_dns and overlay_dns["enhanced-mode"] then
+		fake_ip_active = overlay_dns["enhanced-mode"] == "fake-ip"
+	end
+
+	if fake_ip_active then
 		result["enhanced-mode"] = "fake-ip"
 		result["fake-ip-range"] = "198.18.0.1/16"
-		if not result["fake-ip-filter"] then
+		if not has_nonempty_sequence(result["fake-ip-filter"]) then
 			local filter_file = "/etc/ssrplus/fake_ip_filter.list"
 			local loaded_filter = load_list_file(filter_file) or { "*.lan", "*.local", "time.*.com", "ntp.*.com" }
 			if loaded_filter then
@@ -701,22 +989,23 @@ local function build_dns_section(dns_mode, user_dns)
 			result["use-hosts"] = true
 		end
 
-		result["fallback"] = nil
 		result["fallback"] = get_forward_dns_list()
 
-		if not result["default-nameserver"] then
+		if not has_nonempty_sequence(result["default-nameserver"]) then
 			result["default-nameserver"] = get_fastest_dns()
 		end
-		if not result["direct-nameserver"] then
+		if not has_nonempty_sequence(result["direct-nameserver"]) then
 			result["direct-nameserver"] = get_fastest_dns()
 		end
 		if result["direct-nameserver-follow-policy"] == nil then
 			result["direct-nameserver-follow-policy"] = false
 		end
-		if result["respect-rules"] == nil then
+		if single_node then
+			result["respect-rules"] = false
+		elseif result["respect-rules"] == nil then
 			result["respect-rules"] = true
 		end
-		if not result["fallback-filter"] then
+		if type(result["fallback-filter"]) ~= "table" then
 			local domain_file = "/etc/ssrplus/fallback_domain.list"
 			local domain_list = load_list_file(domain_file) or { "+.google.com", "+.facebook.com", "+.youtube.com" }
 			local ipcidr_file = "/etc/ssrplus/fallback_ipcidr.list"
@@ -733,14 +1022,18 @@ local function build_dns_section(dns_mode, user_dns)
 			end
 		end
 
-		result["nameserver-policy"] = nil
-		result["nameserver-policy"] = {
-			["geosite:geolocation-!cn"] = result["fallback"] or get_forward_dns_list(),
-			["geosite:cn,private,apple"] = get_fastest_dns()
-		}
+		if has_local_geosite(output_path) then
+			result["nameserver-policy"] = {
+				["geosite:geolocation-!cn"] = result["fallback"] or get_forward_dns_list(),
+				["geosite:cn,private,apple"] = get_fastest_dns()
+			}
+		else
+			result["nameserver-policy"] = nil
+		end
 	else
 		result["enhanced-mode"] = "redir-host"
 		result["fake-ip-range"] = nil
+		result["fake-ip-range6"] = nil
 		result["fake-ip-filter"] = nil
 		result["use-hosts"] = nil
 		result["fallback"] = nil
@@ -755,22 +1048,43 @@ local function build_dns_section(dns_mode, user_dns)
 	for k, v in pairs(upstreams) do
 		if k == "proxy-server-nameserver" then
 			result[k] = v
-		elseif result[k] == nil and not (k == "respect-rules" and enable_fake_ip ~= "1") then
+		elseif k == "respect-rules" then
+			if single_node then
+				result[k] = false
+			elseif result[k] == nil and fake_ip_active then
+				result[k] = v
+			end
+		elseif result[k] == nil then
 			result[k] = v
 		end
 	end
 
+	-- Ensure default-nameserver is populated when any DNS list contains domain-based DoH/DoT/DoQ URLs
+	if not has_nonempty_sequence(result["default-nameserver"]) then
+		if has_domain_dns_server(result["proxy-server-nameserver"])
+			or has_domain_dns_server(result["nameserver"])
+			or has_domain_dns_server(result["fallback"])
+			or has_domain_dns_server(result["direct-nameserver"]) then
+			result["default-nameserver"] = get_fastest_dns()
+		end
+	end
+
 	if dns_mode == "7" then
-		result.listen = "127.0.0.1:5335"
+		result.listen = (overlay_dns and overlay_dns.listen) or "127.0.0.1:5335"
 	else
 		result.listen = nil
 	end
 
-	if result.ipv6 == nil then
+	if overlay_dns and overlay_dns.ipv6 ~= nil then
+		result.ipv6 = overlay_dns.ipv6
+	else
 		result.ipv6 = get_filter_aaaa() ~= "1"
 	end
-	if result.ipv6 and enable_fake_ip == "1" and not result["fake-ip-range6"] then
-		result["fake-ip-range6"] = "2001:2::/48"
+
+	if result.ipv6 and fake_ip_active then
+		result["fake-ip-range6"] = "2001:2::/64"
+	else
+		result["fake-ip-range6"] = nil
 	end
 
 	return result
@@ -787,18 +1101,18 @@ local function prepare(input_path, output_path)
 		return false
 	end
 
+	strip_runtime_conflicts(doc)
 	local user_dns = nil
 	if type(doc.dns) == "table" and next(doc.dns) then
 		user_dns = clone_table(doc.dns)
 	end
 
-	strip_runtime_conflicts(doc)
 	local filled_groups = fill_empty_proxy_groups(doc)
 	local stripped_rules = strip_incompatible_script_rules(doc)
 
-	doc.dns = build_dns_section(dns_mode, user_dns)
+	doc.dns = build_dns_section(dns_mode, user_dns, { output_path = output_path })
 
-	doc.rules = merge_rules_with_direct(doc.rules)
+	doc.rules = merge_rules_with_direct(doc.rules, doc)
 	apply_sniffer_config(doc, enable_fake_ip)
 
 	local udp_count = force_udp_true(doc)
@@ -835,23 +1149,35 @@ local function merge(raw_path, overlay_path, output_path)
 		return false
 	end
 
+	strip_runtime_conflicts(raw_doc)
 	local user_dns = nil
 	if type(raw_doc.dns) == "table" and next(raw_doc.dns) then
 		user_dns = clone_table(raw_doc.dns)
 	end
+	local overlay_dns = nil
+	if type(overlay_doc.dns) == "table" and next(overlay_doc.dns) then
+		overlay_dns = clone_table(overlay_doc.dns)
+	end
 
-	strip_runtime_conflicts(raw_doc)
 	local filled_groups = fill_empty_proxy_groups(raw_doc)
 	local stripped_rules = strip_incompatible_script_rules(raw_doc)
 	local merged = deep_merge(raw_doc, overlay_doc)
 
-	local target_dns = user_dns
-	if not target_dns and type(merged.dns) == "table" and next(merged.dns) then
-		target_dns = merged.dns
+	local target_dns = user_dns or {}
+	if overlay_dns then
+		for k, v in pairs(overlay_dns) do
+			target_dns[k] = v
+		end
 	end
-	merged.dns = build_dns_section(dns_mode, target_dns)
+	if not next(target_dns) then
+		target_dns = nil
+	end
+	merged.dns = build_dns_section(dns_mode, target_dns, {
+		overlay_dns = overlay_dns,
+		output_path = output_path
+	})
 
-	merged.rules = merge_rules_with_direct(merged.rules)
+	merged.rules = merge_rules_with_direct(merged.rules, merged)
 	apply_sniffer_config(merged, enable_fake_ip)
 
 	local udp_count = force_udp_true(merged)
@@ -938,7 +1264,7 @@ local function append_client_policy_rules(runtime_path, sid)
 		end
 	end
 
-	doc.rules = merge_rules_with_direct(new_rules)
+	doc.rules = merge_rules_with_direct(new_rules, doc)
 
 	if not dump_yaml(runtime_path, doc) then
 		io.stderr:write("dump_failed\n")
@@ -996,137 +1322,24 @@ local function command_exists(cmd)
 	return command_cache[cmd]
 end
 
--- Strict DNS domain name validation.
-local function valid_dns_domain(domain)
-	if type(domain) ~= "string" or domain == "" or #domain > 253 then
+local function is_ech_dns_input(str)
+	if type(str) ~= "string" or str == "" then
 		return false
 	end
 
-	domain = domain:gsub("%.$", "")
+	local proto = str:match("^([a-zA-Z0-9%+%-%.]+)://")
+	if proto then
+		proto = proto:lower()
+		return proto == "https" or proto == "doh"
+			or proto == "tls" or proto == "dot"
+			or proto == "tcp" or proto == "udp"
+	end
 
-	if domain == "" then
+	local host = parse_dns_server(str)
+	if not host then
 		return false
 	end
-
-	local total = 1
-
-	for label in (domain .. "."):gmatch("(.-)%.") do
-		if #label == 0 or #label > 63
-			or not label:match("^[%w%-]+$")
-			or label:match("^%-")
-			or label:match("%-$") then
-			return false
-		end
-
-		total = total + #label + 1
-	end
-
-	if total > 255 then
-		return false
-	end
-
-	return true
-end
-
--- IPv4 dotted-quad validation. Rejects leading zeros.
-local function valid_ipv4(host)
-	if type(host) ~= "string" then
-		return false
-	end
-
-	local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-	if not a then
-		return false
-	end
-
-	for _, v in ipairs({ a, b, c, d }) do
-		if #v > 1 and v:sub(1, 1) == "0" then
-			return false
-		end
-
-		local n = tonumber(v)
-		if not n or n > 255 then
-			return false
-		end
-	end
-
-	return true
-end
-
--- IPv6 literal validation (standard hex notation, '::' compression).
--- IPv4-embedded forms (::ffff:192.0.2.1) are not accepted.
-local function valid_ipv6(addr)
-	if type(addr) ~= "string" or addr == "" or #addr > 39 then
-		return false
-	end
-
-	if not addr:match("^[%x:]+$") then
-		return false
-	end
-
-	local double_pos = addr:find("::", 1, true)
-	local has_compression = double_pos ~= nil
-
-	if has_compression then
-		local _, count = addr:gsub("::", "")
-		if count ~= 1 then
-			return false
-		end
-	elseif addr:sub(1, 1) == ":" or addr:sub(-1) == ":" then
-		return false
-	end
-
-	local groups = {}
-
-	for group in addr:gmatch("[^:]+") do
-		if #group > 4 then
-			return false
-		end
-
-		groups[#groups + 1] = group
-	end
-
-	if has_compression then
-		return #groups < 8
-	end
-
-	return #groups == 8
-end
-
--- Parse host and port from a DNS server string.
--- Supported: 1.1.1.1, 1.1.1.1:5353, https://host/dns-query,
--- tls://host, [::1]:5353, https://[::1]/dns-query.
-local function parse_dns_server(dns_server)
-	if type(dns_server) ~= "string" or dns_server == "" then
-		return nil, nil
-	end
-
-	local rest = dns_server:gsub("^[a-zA-Z0-9%+%-%.]+://", "")
-	rest = rest:gsub("[/%?#].*$", "")
-
-	if rest == "" then
-		return nil, nil
-	end
-
-	local host, port
-
-	if rest:sub(1, 1) == "[" then
-		host, port = rest:match("^%[([^%]]+)%]:(%d+)$")
-		if not host then
-			host = rest:match("^%[([^%]]+)%]$")
-		end
-	else
-		host, port = rest:match("^([^:]+):(%d+)$")
-		if not host then
-			host = rest:match("^([^:]+)$")
-		end
-	end
-
-	if not host or host == "" then
-		return nil, nil
-	end
-
-	return host, port
+	return valid_ipv4(host) or valid_ipv6(host)
 end
 
 local function fetch_ech_config(domain, dns_server)
@@ -1140,11 +1353,12 @@ local function fetch_ech_config(domain, dns_server)
 		return ech_cache[cache_key] or nil
 	end
 
-	-- Protocol allowlist: "", https, doh, tls, dot.
+	-- Protocol allowlist aligned with is_ech_dns_input: "", https, doh, tls, dot, tcp, udp.
 	local proto = (dns_server:match("^([a-zA-Z0-9%+%-%.]+)://") or ""):lower()
 
 	if proto ~= "" and proto ~= "https" and proto ~= "doh"
-		and proto ~= "tls" and proto ~= "dot" then
+		and proto ~= "tls" and proto ~= "dot"
+		and proto ~= "tcp" and proto ~= "udp" then
 		ech_cache[cache_key] = false
 		return nil
 	end
@@ -1197,16 +1411,35 @@ local function fetch_ech_config(domain, dns_server)
 		safe_port = port
 	end
 
+	-- Preserve custom DoH URL path (strictly validated against shell metacharacters).
+	local doh_path = nil
+	if proto == "https" or proto == "doh" then
+		local after_scheme = dns_server:gsub("^[a-zA-Z0-9%+%-%.]+://", "")
+		local raw_path = after_scheme:match("^[^/]+(/[^?#]*)")
+		if raw_path and raw_path ~= "" and raw_path ~= "/" then
+			if not raw_path:match("^/[%w%.%-%_%/]+$") then
+				ech_cache[cache_key] = false
+				return nil
+			end
+			doh_path = raw_path
+		end
+	end
+
 	local dig_opts = ""
 
 	if proto == "https" or proto == "doh" then
-		dig_opts = "+https"
+		dig_opts = doh_path and ("+https=" .. doh_path) or "+https"
 		if safe_port and safe_port ~= "443" then
 			dig_opts = dig_opts .. " -p " .. safe_port
 		end
 	elseif proto == "tls" or proto == "dot" then
 		dig_opts = "+tls"
 		if safe_port and safe_port ~= "853" then
+			dig_opts = dig_opts .. " -p " .. safe_port
+		end
+	elseif proto == "tcp" then
+		dig_opts = "+tcp"
+		if safe_port and safe_port ~= "53" then
 			dig_opts = dig_opts .. " -p " .. safe_port
 		end
 	else
@@ -1228,7 +1461,8 @@ local function fetch_ech_config(domain, dns_server)
 	local output = handle:read("*a")
 	local ok = handle:close()
 
-	if not ok or not output or output == "" then
+	-- Lua 5.1 returns exit code 0 on success; Lua 5.2+ returns boolean true.
+	if (ok ~= true and ok ~= 0) or not output or output == "" then
 		ech_cache[cache_key] = false
 		return nil
 	end
@@ -1243,9 +1477,50 @@ local function fetch_ech_config(domain, dns_server)
 	return nil
 end
 
+local function apply_ech_options(proxy, sid)
+	if get_server_field(sid, "enable_ech", "0") ~= "1" then
+		return
+	end
+
+	local raw_ech_cfg = trim(get_server_field(sid, "ech_config", ""))
+	local raw_domain = trim(get_server_field(sid, "ech_domain", ""))
+
+	local ech_base64_result = nil
+	local query_server_name = nil
+
+	local domain_part, dns_part = raw_ech_cfg:match("^([%w%-%_]+%.[%w%-%._]+)%+(.+)$")
+	if domain_part and dns_part and is_ech_dns_input(dns_part) then
+		ech_base64_result = fetch_ech_config(domain_part, dns_part)
+		query_server_name = domain_part
+	elseif is_ech_dns_input(raw_ech_cfg) and valid_dns_domain(raw_domain) then
+		ech_base64_result = fetch_ech_config(raw_domain, raw_ech_cfg)
+		query_server_name = raw_domain
+	elseif raw_ech_cfg:match("^[A-Za-z0-9%+%/%-%_%=]+$") and #raw_ech_cfg >= 32 then
+		ech_base64_result = raw_ech_cfg
+		if valid_dns_domain(raw_domain) then
+			query_server_name = raw_domain
+		end
+	elseif valid_dns_domain(raw_domain) then
+		query_server_name = raw_domain
+	end
+
+	-- Keep ECH enabled even if static config is empty or dig lookup failed,
+	-- so Mihomo resolves ECH natively instead of downgrading to plaintext SNI.
+	local ech_opts = {
+		enable = true
+	}
+	if ech_base64_result and ech_base64_result ~= "" then
+		ech_opts.config = ech_base64_result
+	end
+	if query_server_name and query_server_name ~= "" then
+		ech_opts["query-server-name"] = query_server_name
+	end
+	proxy["ech-opts"] = ech_opts
+end
+
 -- ==================== TUIC 节点 ====================
 
-local function build_tuic_runtime_doc(sid, local_port, socks_port, mode)
+local function build_tuic_runtime_doc(sid, local_port, socks_port, mode, output_path)
 	local server = get_server_field(sid, "server", "")
 	local server_port = tonumber(get_server_field(sid, "server_port", "0")) or 0
 	local tuic_ip = get_server_field(sid, "tuic_ip", "")
@@ -1325,18 +1600,27 @@ local function build_tuic_runtime_doc(sid, local_port, socks_port, mode)
 			["store-selected"] = true,
 			["store-fake-ip"] = false
 		},
-		dns = build_dns_section(dns_mode, nil)
+		dns = build_dns_section(dns_mode, nil, { single_node = true, output_path = output_path })
 	}
 	apply_sniffer_config(doc, enable_fake_ip)
 
 	if mode == "socks" then
-		doc["socks-port"] = listen_port
+		if listen_port and listen_port > 0 then
+			doc["socks-port"] = listen_port
+		end
 	else
-		doc["redir-port"] = listen_port
-		doc["tproxy-port"] = listen_port + 1
+		if listen_port and listen_port > 0 then
+			doc["redir-port"] = listen_port
+			doc["tproxy-port"] = listen_port + 1
+		end
 		if socks_listen and socks_listen > 0 then
 			doc["socks-port"] = socks_listen
 		end
+	end
+
+	if not doc["redir-port"] and not doc["socks-port"] then
+		io.stderr:write("invalid_listen_port\n")
+		return nil
 	end
 
 	if doc["socks-port"] and doc["socks-port"] > 0 then
@@ -1359,7 +1643,10 @@ local function build_tuic_runtime_doc(sid, local_port, socks_port, mode)
 end
 
 local function generate_tuic_runtime(sid, output_path, local_port, socks_port, mode)
-	local doc = build_tuic_runtime_doc(sid, local_port, socks_port, mode)
+	local doc = build_tuic_runtime_doc(sid, local_port, socks_port, mode, output_path)
+	if not doc then
+		return false
+	end
 	if not dump_yaml(output_path, doc) then
 		io.stderr:write("dump_failed\n")
 		return false
@@ -1524,52 +1811,7 @@ local function apply_v2ray_tls_options(proxy, sid)
 		}
 	end
 
-	if get_server_field(sid, "enable_ech", "0") == "1" then
-		local raw_ech_cfg = get_server_field(sid, "ech_config", "")
-		local raw_domain = get_server_field(sid, "ech_domain", "")
-
-		local ech_base64_result = nil
-		local query_server_name = nil
-
-		local function is_strict_domain(str)
-			if not str or str == "" then return false end
-			return str:match("^[%w%-%_]+%.[%w%-%._]+$") ~= nil
-		end
-
-		local function is_dns_input(str)
-			if not str or str == "" then return false end
-			return str:match("^https?://") ~= nil
-				or str:match("^tls://") ~= nil
-				or str:match("^tcp://") ~= nil
-				or str:match("^udp://") ~= nil
-				or str:match("^%d+%.%d+%.%d+%.%d+") ~= nil
-		end
-
-		local domain_part, dns_part = raw_ech_cfg:match("^([%w%-%_]+%.[%w%-%._]+)%+(.+)$")
-		if domain_part and dns_part and is_dns_input(dns_part) then
-			ech_base64_result = string_or_nil(fetch_ech_config(domain_part, dns_part))
-			query_server_name = domain_part
-		elseif is_dns_input(raw_ech_cfg) and is_strict_domain(raw_domain) then
-			ech_base64_result = string_or_nil(fetch_ech_config(raw_domain, raw_ech_cfg))
-			query_server_name = raw_domain
-		elseif raw_ech_cfg:match("^[A-Za-z0-9%+%/%-%_%=]+$") and #raw_ech_cfg >= 32 then
-			ech_base64_result = raw_ech_cfg
-			if is_strict_domain(raw_domain) then
-				query_server_name = raw_domain
-			end
-		end
-
-		if ech_base64_result then
-			proxy["ech-opts"] = {
-				enable = true,
-				config = ech_base64_result
-			}
-
-			if query_server_name and query_server_name ~= "" then
-				proxy["ech-opts"]["query-server-name"] = query_server_name
-			end
-		end
-	end
+	apply_ech_options(proxy, sid)
 end
 
 local function apply_trojan_tls_options(proxy, sid)
@@ -1590,52 +1832,7 @@ local function apply_trojan_tls_options(proxy, sid)
 		}
 	end
 
-	if get_server_field(sid, "enable_ech", "0") == "1" then
-		local raw_ech_cfg = get_server_field(sid, "ech_config", "")
-		local raw_domain = get_server_field(sid, "ech_domain", "")
-
-		local ech_base64_result = nil
-		local query_server_name = nil
-
-		local function is_strict_domain(str)
-			if not str or str == "" then return false end
-			return str:match("^[%w%-%_]+%.[%w%-%._]+$") ~= nil
-		end
-
-		local function is_dns_input(str)
-			if not str or str == "" then return false end
-			return str:match("^https?://") ~= nil
-				or str:match("^tls://") ~= nil
-				or str:match("^tcp://") ~= nil
-				or str:match("^udp://") ~= nil
-				or str:match("^%d+%.%d+%.%d+%.%d+") ~= nil
-		end
-
-		local domain_part, dns_part = raw_ech_cfg:match("^([%w%-%_]+%.[%w%-%._]+)%+(.+)$")
-		if domain_part and dns_part and is_dns_input(dns_part) then
-			ech_base64_result = string_or_nil(fetch_ech_config(domain_part, dns_part))
-			query_server_name = domain_part
-		elseif is_dns_input(raw_ech_cfg) and is_strict_domain(raw_domain) then
-			ech_base64_result = string_or_nil(fetch_ech_config(raw_domain, raw_ech_cfg))
-			query_server_name = raw_domain
-		elseif raw_ech_cfg:match("^[A-Za-z0-9%+%/%-%_%=]+$") and #raw_ech_cfg >= 32 then
-			ech_base64_result = raw_ech_cfg
-			if is_strict_domain(raw_domain) then
-				query_server_name = raw_domain
-			end
-		end
-
-		if ech_base64_result then
-			proxy["ech-opts"] = {
-				enable = true,
-				config = ech_base64_result
-			}
-
-			if query_server_name and query_server_name ~= "" then
-				proxy["ech-opts"]["query-server-name"] = query_server_name
-			end
-		end
-	end
+	apply_ech_options(proxy, sid)
 end
 
 -- Xray camel → mihomo kebab（反向字段表）
@@ -1960,7 +2157,7 @@ local function build_v2ray_mihomo_proxy(sid)
 	return proxy
 end
 
-local function build_single_proxy_runtime_doc(proxy, local_port, socks_port, mode)
+local function build_single_proxy_runtime_doc(proxy, local_port, socks_port, mode, output_path)
 	local listen_port = tonumber(local_port)
 	local socks_listen = tonumber(socks_port)
 
@@ -1988,18 +2185,27 @@ local function build_single_proxy_runtime_doc(proxy, local_port, socks_port, mod
 			["store-selected"] = true,
 			["store-fake-ip"] = false
 		},
-		dns = build_dns_section(dns_mode, nil)
+		dns = build_dns_section(dns_mode, nil, { single_node = true, output_path = output_path })
 	}
 	apply_sniffer_config(doc, enable_fake_ip)
 
 	if mode == "socks" then
-		doc["socks-port"] = listen_port
+		if listen_port and listen_port > 0 then
+			doc["socks-port"] = listen_port
+		end
 	else
-		doc["redir-port"] = listen_port
-		doc["tproxy-port"] = listen_port + 1
+		if listen_port and listen_port > 0 then
+			doc["redir-port"] = listen_port
+			doc["tproxy-port"] = listen_port + 1
+		end
 		if socks_listen and socks_listen > 0 then
 			doc["socks-port"] = socks_listen
 		end
+	end
+
+	if not doc["redir-port"] and not doc["socks-port"] then
+		io.stderr:write("invalid_listen_port\n")
+		return nil
 	end
 
 	if doc["socks-port"] and doc["socks-port"] > 0 then
@@ -2234,7 +2440,7 @@ local function build_kcptun_plugin(proxy, sid)
 	}
 end
 
-local function build_shadowsocks_runtime_doc(sid, local_port, socks_port, mode)
+local function build_shadowsocks_runtime_doc(sid, local_port, socks_port, mode, output_path)
 	local server = get_server_field(sid, "server", "")
 	local server_port = tonumber(get_server_field(sid, "server_port", "0")) or 0
 	local method = get_server_field(sid, "encrypt_method_ss", "none")
@@ -2282,20 +2488,29 @@ local function build_shadowsocks_runtime_doc(sid, local_port, socks_port, mode)
 			["store-selected"] = true,
 			["store-fake-ip"] = false
 		},
-		dns = build_dns_section(dns_mode, nil)
+		dns = build_dns_section(dns_mode, nil, { single_node = true, output_path = output_path })
 	}
 	apply_sniffer_config(doc, enable_fake_ip)
 
 	local listen_port = tonumber(local_port)
 	local socks_listen = tonumber(socks_port)
 	if mode == "socks" then
-		doc["socks-port"] = listen_port
+		if listen_port and listen_port > 0 then
+			doc["socks-port"] = listen_port
+		end
 	else
-		doc["redir-port"] = listen_port
-		doc["tproxy-port"] = listen_port + 1
+		if listen_port and listen_port > 0 then
+			doc["redir-port"] = listen_port
+			doc["tproxy-port"] = listen_port + 1
+		end
 		if socks_listen and socks_listen > 0 then
 			doc["socks-port"] = socks_listen
 		end
+	end
+
+	if not doc["redir-port"] and not doc["socks-port"] then
+		io.stderr:write("invalid_listen_port\n")
+		return nil
 	end
 
 	if doc["socks-port"] and doc["socks-port"] > 0 then
@@ -2318,7 +2533,10 @@ local function build_shadowsocks_runtime_doc(sid, local_port, socks_port, mode)
 end
 
 local function generate_shadowsocks_runtime(sid, output_path, local_port, socks_port, mode)
-	local doc = build_shadowsocks_runtime_doc(sid, local_port, socks_port, mode)
+	local doc = build_shadowsocks_runtime_doc(sid, local_port, socks_port, mode, output_path)
+	if not doc then
+		return false
+	end
 	if not dump_yaml(output_path, doc) then
 		io.stderr:write("dump_failed\n")
 		return false
@@ -2332,7 +2550,10 @@ local function generate_v2ray_runtime(sid, output_path, local_port, socks_port, 
 		io.stderr:write("unsupported_or_invalid_v2ray_node\n")
 		return false
 	end
-	local doc = build_single_proxy_runtime_doc(proxy, local_port, socks_port, mode)
+	local doc = build_single_proxy_runtime_doc(proxy, local_port, socks_port, mode, output_path)
+	if not doc then
+		return false
+	end
 	if not dump_yaml(output_path, doc) then
 		io.stderr:write("dump_failed\n")
 		return false

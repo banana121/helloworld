@@ -21,8 +21,12 @@ for _, def in ipairs(panel_defs) do
 	end
 end
 
-local default_dashboard = luci.sys.exec(
-	'uci -q get shadowsocksr.@global[0].default_dashboard 2>/dev/null'):gsub("%s+$", "")
+local uci = require "luci.model.uci".cursor()
+local default_dashboard = (uci:get_first("shadowsocksr", "global", "default_dashboard") or ""):gsub("%s+$", ""):lower()
+local clash_api_secret = (uci:get_first("shadowsocksr", "global", "clash_api_secret") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+if clash_api_secret == "" then
+	clash_api_secret = "clash"
+end
 
 local default_panel = ""
 if default_dashboard ~= "" then
@@ -406,6 +410,9 @@ end
 	<script type="text/javascript">
 	if (!window.ssrXHR) {
 		window.ssrXHR = (function() {
+			var queue = [];
+			var busy = false;
+
 			function encode(data) {
 				var pairs = [];
 				var key;
@@ -417,44 +424,62 @@ end
 				return pairs.join('&');
 			}
 
-			function request(method, url, data, callback) {
-				var lower = method.toLowerCase();
-				if (window.XHR && typeof window.XHR[lower] === 'function') {
-					return window.XHR[lower](url, data, callback);
-				}
-
+			function drain() {
+				if (busy || !queue.length) return;
+				busy = true;
+				var job = queue.shift();
+				var lower = job.method.toLowerCase();
 				var xhr = new XMLHttpRequest();
-				var payload = encode(data);
-				var finalUrl = url;
+				var payload = encode(job.data);
+				var finalUrl = job.url;
+				var settled = false;
+
+				function finish(rv) {
+					if (settled) return;
+					settled = true;
+					busy = false;
+					try { if (job.callback) job.callback(xhr, rv); } finally { drain(); }
+				}
 
 				if (lower === 'get' && payload) {
-					finalUrl += (url.indexOf('?') === -1 ? '?' : '&') + payload;
+					finalUrl += (job.url.indexOf('?') === -1 ? '?' : '&') + payload;
 				}
 
-				xhr.open(method, finalUrl, true);
+				xhr.open(job.method, finalUrl, true);
+				xhr.withCredentials = true;
+				xhr.timeout = job.timeoutMs || 30000;
 				xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 				if (lower !== 'get') {
 					xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
 				}
-				xhr.onreadystatechange = function() {
-					if (xhr.readyState !== 4) return;
-
+				xhr.onload = function() {
 					var rv = null;
 					try {
 						rv = JSON.parse(xhr.responseText || 'null');
 					} catch (e) {}
-
-					if (callback) callback(xhr, rv);
+					finish(xhr.status >= 200 && xhr.status < 300 ? rv : null);
 				};
-				xhr.send(lower === 'get' ? null : payload);
+				xhr.onerror = function() { finish(null); };
+				xhr.ontimeout = function() { finish(null); };
+				xhr.onabort = function() { finish(null); };
+				try {
+					xhr.send(lower === 'get' ? null : payload);
+				} catch (e) {
+					finish(null);
+				}
+			}
+
+			function request(method, url, data, callback, timeoutMs) {
+				queue.push({ method: method, url: url, data: data, callback: callback, timeoutMs: timeoutMs });
+				drain();
 			}
 
 			return {
-				get: function(url, data, callback) {
-					return request('GET', url, data, callback);
+				get: function(url, data, callback, timeoutMs) {
+					return request('GET', url, data, callback, timeoutMs);
 				},
-				post: function(url, data, callback) {
-					return request('POST', url, data, callback);
+				post: function(url, data, callback, timeoutMs) {
+					return request('POST', url, data, callback, timeoutMs);
 				}
 			};
 		})();
@@ -508,7 +533,8 @@ end
 	}
 
 	(function() {
-		var currentPanelSid = '<%=current_sid%>';
+		var currentPanelSid = <%=string.format("%q", current_sid or "")%>;
+		var activeClashSid = <%=string.format("%q", (current_sid and clash_nodes[current_sid]) and current_sid or "")%>;
 		var currentEditorSid = '';
 		var clientPolicies = [];
 		var lanClients = [];
@@ -522,7 +548,8 @@ end
 		};
 
 		var MIHOMO_PANEL_PORT = 16756;
-		var MIHOMO_PANEL_DEFAULT = '<%=default_panel%>';
+		var MIHOMO_PANEL_DEFAULT = <%=string.format("%q", default_panel)%>;
+		var MIHOMO_PANEL_SECRET = <%=string.format("%q", clash_api_secret)%>;
 
 		var installedPanels = [
 		<%
@@ -532,23 +559,45 @@ end
 		<% end -%>
 		];
 
-		function buildMihomoPanelUrl(path) {
-			var host = window.location.hostname;
-			if (host.indexOf(':') >= 0) {
+		function getMihomoHost() {
+			var host = window.location.hostname || '127.0.0.1';
+			if (host.indexOf(':') >= 0 && host.charAt(0) !== '[') {
 				host = '[' + host + ']';
 			}
-			return 'http://' + host + ':' + MIHOMO_PANEL_PORT + path;
+			return host;
 		}
 
-		function openPanelUrl(path) {
-			if (!path) {
+		function buildMihomoPanelBaseUrl(path) {
+			return 'http://' + getMihomoHost() + ':' + MIHOMO_PANEL_PORT + path;
+		}
+
+		function buildMihomoPanelUrl(panel, sid) {
+			if (!panel || !panel.path) {
+				return '';
+			}
+			var host = getMihomoHost();
+			var base = buildMihomoPanelBaseUrl(panel.path);
+			var encHost = encodeURIComponent(host);
+			var encSecret = MIHOMO_PANEL_SECRET ? encodeURIComponent(MIHOMO_PANEL_SECRET) : '';
+			if (panel.name === 'yacd') {
+				return base + '?hostname=' + encHost + '&port=' + MIHOMO_PANEL_PORT + (encSecret ? '&secret=' + encSecret : '');
+			}
+			if (panel.name === 'dashboard') {
+				return base + '#/?host=' + encHost + '&port=' + MIHOMO_PANEL_PORT + (encSecret ? '&secret=' + encSecret : '');
+			}
+			return base + '#/setup?hostname=' + encHost + '&port=' + MIHOMO_PANEL_PORT + (encSecret ? '&secret=' + encSecret : '');
+		}
+
+		function openPanelUrl(panel, sid) {
+			var url = buildMihomoPanelUrl(panel, sid);
+			if (!url) {
 				return false;
 			}
-			window.open(buildMihomoPanelUrl(path), '_blank');
+			window.open(url, '_blank', 'noopener,noreferrer');
 			return false;
 		}
 
-		function showPanelChooser() {
+		function showPanelChooser(sid) {
 			var mask = document.getElementById('ssr-panel-chooser-mask');
 			var modal = document.getElementById('ssr-panel-chooser');
 			var listEl = document.getElementById('ssr-panel-chooser-list');
@@ -556,12 +605,13 @@ end
 				return false;
 			}
 
+			var targetSid = sid || currentPanelSid;
 			listEl.innerHTML = '';
 
 			if (!installedPanels.length) {
 				var empty = document.createElement('div');
 				empty.style.color = 'var(--ssr-clash-modal-muted)';
-				empty.style.padding = '12px 0';
+				empty.style.padding = '4px 0 8px';
 				empty.textContent = '<%:No dashboard panel installed. Please install one first.%>';
 				listEl.appendChild(empty);
 			} else {
@@ -579,7 +629,7 @@ end
 
 					var urlEl = document.createElement('div');
 					urlEl.className = 'ssr-panel-url';
-					urlEl.textContent = buildMihomoPanelUrl(panel.path);
+					urlEl.textContent = buildMihomoPanelBaseUrl(panel.path);
 
 					info.appendChild(nameEl);
 					info.appendChild(urlEl);
@@ -594,12 +644,43 @@ end
 
 					item.onclick = function() {
 						closePanelChooser();
-						openPanelUrl(panel.path);
+						openPanelUrl(panel, targetSid);
 					};
 
 					listEl.appendChild(item);
 				});
 			}
+
+			var builtinItem = document.createElement('div');
+			builtinItem.className = 'ssr-panel-chooser-item';
+
+			var builtinInfo = document.createElement('div');
+			builtinInfo.style.flex = '1 1 auto';
+			builtinInfo.style.minWidth = '0';
+
+			var builtinName = document.createElement('div');
+			builtinName.className = 'ssr-panel-name';
+			builtinName.textContent = '<%:Clash Panel%>';
+
+			var builtinDesc = document.createElement('div');
+			builtinDesc.className = 'ssr-panel-url';
+			builtinDesc.textContent = '<%:Built-in LuCI Panel (works over HTTPS / reverse proxy)%>';
+
+			builtinInfo.appendChild(builtinName);
+			builtinInfo.appendChild(builtinDesc);
+			builtinItem.appendChild(builtinInfo);
+
+			var builtinTag = document.createElement('span');
+			builtinTag.className = 'ssr-panel-tag';
+			builtinTag.style.background = '#555';
+			builtinTag.textContent = '<%:Built-in%>';
+			builtinItem.appendChild(builtinTag);
+
+			builtinItem.onclick = function() {
+				closePanelChooser();
+				openPanel(targetSid);
+			};
+			listEl.appendChild(builtinItem);
 
 			mask.style.display = 'block';
 			modal.style.display = 'block';
@@ -614,8 +695,8 @@ end
 			return false;
 		}
 
-		window.ssrClashOpenPanelChooser = function() {
-			return showPanelChooser();
+		window.ssrClashOpenPanelChooser = function(sid) {
+			return showPanelChooser(sid);
 		};
 
 		function setPanelStatus(text, color) {
@@ -1062,7 +1143,7 @@ end
 		};
 
 		window.ssrClashOpenClientRulesPanel = function(sid) {
-			openPanel(sid);
+			openPanel(sid, true);
 			return openClientRulesPanel(sid);
 		};
 
@@ -1103,7 +1184,7 @@ end
 			});
 		}
 
-		function openPanel(sid) {
+		function openPanel(sid, skipLoadGroups) {
 			var modal = document.getElementById('ssr-clash-modal');
 			var mask = document.getElementById('ssr-clash-modal-mask');
 			var title = document.getElementById('ssr-clash-modal-title');
@@ -1118,7 +1199,9 @@ end
 
 			mask.style.display = 'block';
 			modal.style.display = 'block';
-			loadGroups(sid);
+			if (!skipLoadGroups) {
+				loadGroups(sid);
+			}
 			return false;
 		}
 
@@ -1176,7 +1259,7 @@ end
 			var row = wrap ? wrap.closest('.cbi-value') : null;
 			var btnContainer = document.getElementById('ssr-clash-main-buttons');
 
-			if (row && !clashNodes['<%=current_sid%>']) {
+			if (row && !clashNodes[currentPanelSid]) {
 				row.style.display = 'none';
 				if (btnContainer) btnContainer.style.display = 'none';
 			}
@@ -1203,7 +1286,8 @@ end
 
 			if (panelBtn) {
 				panelBtn.onclick = function() {
-					return window.ssrClashOpenPanelChooser();
+					var sid = this.getAttribute('data-sid') || currentPanelSid;
+					return window.ssrClashOpenPanelChooser(sid);
 				};
 			}
 
@@ -1302,23 +1386,21 @@ end
 			class="btn cbi-button"
 			value="<%:Custom Client Proxies Rules%>"
 			title="<%:Custom Client Proxies Rules%>"
-			data-sid="<%=current_sid%>" />
+			data-sid="<%=luci.xml.pcdata(current_sid)%>" />
 		<input
 			type="button"
 			id="ssr-clash-main-reset-defaults"
 			class="btn cbi-button"
 			value="<%:Reset Default Proxies Rules%>"
 			title="<%:Reset Default Proxies Rules%>"
-			data-sid="<%=current_sid%>" />
-		<% if #installed_panels > 0 then %>
+			data-sid="<%=luci.xml.pcdata(current_sid)%>" />
 		<input
 			type="button"
 			id="ssr-clash-main-open"
 			class="btn cbi-button cbi-button-apply"
 			value="<%:Mihomo Pannel%>"
 			title="<%:Mihomo Pannel%>"
-			data-sid="<%=current_sid%>" />
-		<% end %>
+			data-sid="<%=luci.xml.pcdata(current_sid)%>" />
 	</div>
 
 	<div id="ssr-panel-chooser-mask"></div>

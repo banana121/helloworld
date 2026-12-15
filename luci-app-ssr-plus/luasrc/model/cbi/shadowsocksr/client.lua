@@ -3,40 +3,17 @@
 -- Licensed to the public under the GNU General Public License v3.
 
 local m, s, sec, o
+local nixio = require "nixio"
 local uci = require "luci.model.uci".cursor()
 local URL = require "url"
-local sys = require "luci.sys"
-local util = require "luci.util"
 local datatypes = require "luci.cbi.datatypes"
-
--- 获取 LAN IP 地址
-function lanip()
-	local lan_ip
-
-	-- 尝试从 UCI 直接读取
-	lan_ip = sys.exec("uci -q get network.lan.ipaddr 2>/dev/null | awk -F'/' '{print $1}' | tr -d '\\n'")
-
-	-- 尝试从 LAN 接口信息中读取（优先 ifname，再 fallback 到 device）
-	if not lan_ip or lan_ip == "" then
-		lan_ip = sys.exec([[
-ip -4 addr show $(uci -q -p /tmp/state get network.lan.ifname || uci -q -p /tmp/state get network.lan.device) 2>/dev/null \
-  | grep -w 'inet' | awk '{print $2}' | cut -d'/' -f1 | grep -v '^127\.' | head -n1 | tr -d '\n']])
-	end
-
-	-- 取任意一个 global IPv4 地址
-	if not lan_ip or lan_ip == "" then
-		lan_ip = sys.exec([[
-ip -4 addr show scope global 2>/dev/null \
-  | grep -w 'inet' | awk '{print $2}' | cut -d'/' -f1 | grep -v '^127\.' | head -n1 | tr -d '\n']])
-	end
-
-	return lan_ip
-end
-
-local lan_ip = lanip()
 local clash_nodes = {}
 local function is_finded(e)
-	return sys.exec(string.format('type -t -p "%s" -p "/usr/libexec/%s" 2>/dev/null', e, e)) ~= ""
+	return nixio.fs.access("/usr/bin/" .. e, "x")
+		or nixio.fs.access("/usr/sbin/" .. e, "x")
+		or nixio.fs.access("/bin/" .. e, "x")
+		or nixio.fs.access("/sbin/" .. e, "x")
+		or nixio.fs.access("/usr/libexec/" .. e, "x")
 end
 
 local function clash_display_name(s)
@@ -51,21 +28,49 @@ local function clash_display_name(s)
 end
 
 local function is_valid_dns(str)
+	if type(str) ~= "string" or str == "" then
+		return false
+	end
+	if str:find("[%s%c'\"`$;|&<>\\]") then
+		return false
+	end
+
 	if datatypes.ip4addrport(str) then
 		return true
 	end
 
-	local scheme, target = str:match("^([a-zA-Z0-9%+%-%.]+)://(.+)$")
+	local ipv6_host, ipv6_port = str:match("^%[([0-9a-fA-F:]+)%]:(%d+)$")
+	if ipv6_host and ipv6_port then
+		local p = tonumber(ipv6_port)
+		if p and p >= 1 and p <= 65535 and datatypes.ip6addr(ipv6_host) then
+			return true
+		end
+		return false
+	end
+
+	local scheme, target = str:match("^([a-zA-Z][a-zA-Z0-9%+%-%.]*)://(.+)$")
 	if scheme and target and #target > 0 then
 		return true
 	end
 
-	local host = str:match("^([^:]+):%d+$") or str
-	if host:match("[a-zA-Z]") 
-	   and not host:match("[^%w%.%-]") 
-	   and not host:match("^[%.%-]") 
-	   and not host:match("[%.%-]$") 
-	   and not host:match("%.%.") then
+	local host, port_str = str:match("^([^:]+):(%d+)$")
+	if host then
+		local p = tonumber(port_str)
+		if not p or p < 1 or p > 65535 then
+			return false
+		end
+	else
+		if str:find(":", 1, true) then
+			return false
+		end
+		host = str
+	end
+
+	if host:match("[a-zA-Z]")
+		and not host:match("[^%w%.%-]")
+		and not host:match("^[%.%-]")
+		and not host:match("[%.%-]$")
+		and not host:match("%.%.") then
 		return true
 	end
 
@@ -83,9 +88,9 @@ uci:foreach("shadowsocksr", "servers", function(s)
 	end
 
 	if s.type ~= "tun" and s.alias then
-		server_table[s[".name"]] = "[%s]:%s" % {string.upper(s.v2ray_protocol or s.type), s.alias}
+		server_table[s[".name"]] = "[%s]:%s" % {string.upper(s.v2ray_protocol or s.type or ""), s.alias}
 	elseif s.type ~= "tun" and s.server and s.server_port then
-		server_table[s[".name"]] = "[%s]:%s:%s" % {string.upper(s.v2ray_protocol or s.type), s.server, s.server_port}
+		server_table[s[".name"]] = "[%s]:%s:%s" % {string.upper(s.v2ray_protocol or s.type or ""), s.server, s.server_port}
 	elseif s.type ~= "tun" then
 		local display_name = clash_display_name(s)
 		if display_name then
@@ -130,7 +135,7 @@ o = s:option(ListValue, "run_mode", translate("Running Mode"))
 o:value("gfw", translate("GFW List Mode"))
 o:value("router", translate("IP Route Mode"))
 o:value("all", translate("Global Mode"))
-o.default = gfw
+o.default = "gfw"
 
 o = s:option(Flag, "ipv6_support", translate("IPv6 Traffic Proxy"))
 o.description = translate("Proxy IPv6 traffic using the selected running mode.<br>Allow AAAA replies while enabled and restore the DNS filter when stopped.")
@@ -139,7 +144,7 @@ o.rmempty = false
 function o.validate(self, value, section)
 	if value == "1" then
 		local has_nft = is_finded("nft") and is_finded("fw4")
-		local has_ipt = is_finded("ip6tables") and is_finded("ipset") and is_finded("fw3")
+		local has_ipt = (is_finded("ip6tables") or is_finded("ip6tables-legacy")) and is_finded("ipset") and is_finded("fw3")
 		if not has_nft and not has_ipt then
 			return nil, translate("IPv6 proxy requires nftables (fw4+nft) or ip6tables (fw3+ip6tables+ipset).")
 		end
@@ -169,6 +174,16 @@ end
 o:value("7", translate("Prefer module built-in DNS"))
 o:value("0", translate("Use Local DNS Service listen port 5335"))
 o.default = 1
+
+if is_finded("chinadns-ng") then
+	o = s:option(ListValue, "chinadns_ng_proto", translate("ChinaDNS-NG query protocol"))
+	o:value("none", translate("UDP/TCP upstream"))
+	o:value("tcp", translate("TCP upstream"))
+	o:value("udp", translate("UDP upstream"))
+	o:value("tls", translate("DoT upstream (Need use wolfssl version)"))
+	o:depends("pdnsd_enable", "6")
+	o.default = "tcp"
+end
 
 o = s:option(Value, "dns2tcp_tunnel_forward", translate("Anti-pollution DNS Server"))
 o:value("8.8.4.4:53", translate("Google Public DNS (8.8.4.4)"))
@@ -204,7 +219,7 @@ o.datatype = nil
 o.description =
 	"<ul>" ..
 	"<li>" .. translate("Custom DNS Server (supports format IP:PORT, domain name, or scheme://...).") .. "</li>" ..
-	"<li>" .. translate("Muitiple DNS server can saperate with ','") .. "</li>" ..
+	"<li>" .. translate("Multiple DNS servers can be separated with ','") .. "</li>" ..
 	"<li>" .. translate("Note: IP addresses MUST specify a port.") .. "</li>" ..
 	"</ul>"
 o.default = "8.8.4.4:53"
@@ -215,8 +230,9 @@ o.validate = function(self, value, section)
 			part = part:gsub("^%s*", ""):gsub("%s*$", "")
 			if part ~= "" then
 				if not is_valid_dns(part) then
-					return nil, translate("Expecting: %s"):format(translate("IP:PORT, Domain, or Protocol URL (e.g. 8.8.8.8:53, dns.google, https://...).") ..
-						"<br>".. translate("Note: Pure IP without port is not allowed."))
+					return nil, translate("Expecting: %s"):format(
+						translate("IP:PORT, Domain, or Protocol URL (e.g. 8.8.8.8:53, dns.google, https://...).") .. " " ..
+						translate("Note: Pure IP without port is not allowed."))
 				end
 				table.insert(parts, part)
 			end
@@ -269,19 +285,11 @@ if is_finded("chinadns-ng") then
 	o:value("1.1.1.1:53", translate("Cloudflare DNS (1.1.1.1)"))
 	o:depends("pdnsd_enable", "6")
 	o.default = "8.8.4.4:53"
-	o.description = translate(
+	o.description =
 		"<ul>" ..
-		"<li>" .. translate("Custom DNS Server format as IP:PORT (default: 8.8.4.4:53)") .. "</li>" .. 
-		"<li>" .. translate("Muitiple DNS server can saperate with ','") .. "</li>" ..
+		"<li>" .. translate("Custom DNS Server format as IP:PORT (default: 8.8.4.4:53)") .. "</li>" ..
+		"<li>" .. translate("Multiple DNS servers can be separated with ','") .. "</li>" ..
 		"</ul>"
-	)
-
-	o = s:option(ListValue, "chinadns_ng_proto", translate("ChinaDNS-NG query protocol"))
-	o:value("none", translate("UDP/TCP upstream"))
-	o:value("tcp", translate("TCP upstream"))
-	o:value("udp", translate("UDP upstream"))
-	o:value("tls", translate("DoT upstream (Need use wolfssl version)"))
-	o:depends("pdnsd_enable", "6")
 
 	o = s:option(Value, "chinadns_forward", translate("Domestic DNS Server"))
 	o:value("none", translate("Disable ChinaDNS-NG"))
@@ -296,12 +304,11 @@ if is_finded("chinadns-ng") then
 	o:value("1.2.4.8:53", translate("CNNIC SDNS (1.2.4.8)"))
 	o:depends({pdnsd_enable = "6", run_mode = "router"})
 	o.default = "wan"
-	o.description = translate(
+	o.description =
 		"<ul>" ..
-		"<li>" .. translate("Custom DNS Server format as IP:PORT (default: disabled)") .. "</li>" .. 
-		"<li>" .. translate("Muitiple DNS server can saperate with ','") .. "</li>" ..
+		"<li>" .. translate("Custom DNS Server format as IP:PORT (default: disabled)") .. "</li>" ..
+		"<li>" .. translate("Multiple DNS servers can be separated with ','") .. "</li>" ..
 		"</ul>"
-	)
 	o.validate = function(self, value, section)
 		if (section and value) then
 			if value == "none" or value == "wan" or value == "wan_114" then

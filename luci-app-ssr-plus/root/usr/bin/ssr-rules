@@ -8,8 +8,6 @@
 #
 
 . $IPKG_INSTROOT/etc/init.d/shadowsocksr
-. $IPKG_INSTROOT/usr/share/shadowsocksr/ipv6_ipt.sh
-. $IPKG_INSTROOT/usr/share/shadowsocksr/ipv6-nft.sh
 . $IPKG_INSTROOT/lib/functions/network.sh
 
 # Detect firewall version and set appropriate tools
@@ -19,11 +17,13 @@ detect_firewall() {
 		nftables)
 			USE_NFT=1  
 			NFT="nft"
+			. $IPKG_INSTROOT/usr/share/shadowsocksr/ipv6-nft.sh
 			;;
 		iptables)
 			USE_NFT=0
-			IPT="iptables -t nat"        # alias of iptables TCP
-			ipt="iptables -t mangle"     # alias of iptables UDP
+			IPT="iptables -w -t nat"        # alias of iptables TCP
+			ipt="iptables -w -t mangle"     # alias of iptables UDP
+			. $IPKG_INSTROOT/usr/share/shadowsocksr/ipv6_ipt.sh
 			;;
 		*)
 			echolog "ERROR: No supported firewall backend"
@@ -41,13 +41,18 @@ detect_firewall() {
 # Initialize firewall detection
 detect_firewall || exit 1
 
-# 【核心修复】：为解决接口绑定在 LAN 区时运行时状态缺失而设计的标准反查与兜底函数
+# Resolve a logical network name to its device; accept a raw device name
+# when network_get_device cannot resolve the supplied value.
 get_real_ifname() {
 	local name="$1"
 	local real_name=""
-	network_get_device real_name "$name" 2>/dev/null
-	[ -z "$real_name" ] && real_name="$name"
-	echo "$real_name"
+
+	[ -n "$name" ] || return 1
+
+	network_get_device real_name "$name" 2>/dev/null || real_name=""
+	[ -n "$real_name" ] || real_name="$name"
+
+	printf '%s\n' "$real_name"
 }
 
 TAG="_SS_SPEC_RULE_"                                  # comment tag
@@ -63,8 +68,66 @@ FLUSH_RULES=0
 CLEANUP_PERSISTENCE=0
 ENABLE_FAKE_IP=0
 ACTUAL_CORE=""
+ENABLE_FAKE_IP_STATE_FILE="/tmp/.last_enable_fake_ip"
+ACTUAL_CORE_STATE_FILE="/tmp/.last_actual_core"
 # ASCII code for SSRP.Use whatever,just not the same.
 FWMARK="0x53535250"
+
+# Runtime ownership markers for IPv4 policy rules and routes.
+IPV4_RULE_OWNER_FILE="/tmp/.ssr_ipv4_rule_owned"
+IPV4_ROUTE_OWNER_FILE="/tmp/.ssr_ipv4_route_owned"
+
+ipv4_policy_apply() {
+	local rule_exists=0
+	local route_exists=0
+
+	if ip -o rule show 2>/dev/null | awk -v mark="$FWMARK" '
+		$1 == "999:" {
+			for (i = 1; i <= NF; i++)
+				if ($i == "fwmark" && $(i + 1) == mark) found=1
+				else if ($i == "lookup" && $(i + 1) == "999") table=1
+		}
+		END { exit !(found && table) }
+	'; then
+		rule_exists=1
+	else
+		ip rule add fwmark "$FWMARK" table 999 priority 999 2>/dev/null || return 1
+		: > "$IPV4_RULE_OWNER_FILE" || {
+			ip rule del fwmark "$FWMARK" table 999 priority 999 2>/dev/null
+			return 1
+		}
+	fi
+
+	if ip route show table 999 2>/dev/null | grep -Eq '^local 0\.0\.0\.0/0 dev lo([[:space:]]|$)'; then
+		route_exists=1
+	else
+		ip route add local 0.0.0.0/0 dev lo table 999 2>/dev/null || return 1
+		: > "$IPV4_ROUTE_OWNER_FILE" || {
+			ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
+			return 1
+		}
+	fi
+	return 0
+}
+
+ipv4_policy_cleanup() {
+	local failed=0
+
+	# Remove every SSRP policy rule at the priority used by apply.
+	# The loop also handles duplicate rules left by older script revisions.
+	while ip rule del fwmark "$FWMARK" table 999 priority 999 2>/dev/null; do
+		:
+	done
+
+	# Remove the SSRP local route from table 999.
+	# A missing route is not considered a cleanup failure.
+	ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null || :
+
+	# Remove ownership markers.
+	rm -f "$IPV4_RULE_OWNER_FILE" "$IPV4_ROUTE_OWNER_FILE" || failed=1
+
+	return "$failed"
+}
 
 if [ "$USE_NFT" = "1" ]; then
 	# NFTables persistence directory
@@ -285,186 +348,128 @@ flush_r() {
 	else
 		flush_iptables_legacy
 	fi
-	return 0
 }
 
+# Remove SSRP nftables tables completely during stop/restart.
 flush_nftables() {
-	ipv6_policy_cleanup
-	# Delete inet ss_spec table
+	local failed=0
+	local inet_table_cleanup=0
+
+	# The three tables are SSRP's complete runtime ruleset. Delete the tables
+	# themselves so all chains and all sets (including shared-name sets) are
+	# removed before the normal setup path recreates them.
+	#
+	# Only fall back to per-chain IPv6 cleanup when deleting inet ss_spec
+	# fails. If the table does not exist or was deleted successfully, the
+	# individual IPv6 chains and sets have already been removed.
 	if $NFT list table inet ss_spec >/dev/null 2>&1; then
-		# Delete all chains
-		local CHAINS=$($NFT list table inet ss_spec | awk '/chain [a-zA-Z0-9_-]+/ {print $2}' | sort -u)
-		for chain in $CHAINS; do
-			$NFT flush chain inet ss_spec "$chain" 2>/dev/null
-			$NFT delete chain inet ss_spec "$chain" 2>/dev/null
-		done
-
-		# Delete all sets
-		local SETS=$($NFT list table inet ss_spec | awk '/set [a-zA-Z0-9_-]+/ {print $2}' | sort -u)
-		for setname in $SETS; do
-			$NFT flush set inet ss_spec "$setname" 2>/dev/null
-			$NFT delete set inet ss_spec "$setname" 2>/dev/null
-		done
-
-		# Delete entire table
-		$NFT delete table inet ss_spec 2>/dev/null
+		if ! $NFT delete table inet ss_spec 2>/dev/null; then
+			failed=1
+			inet_table_cleanup=1
+		fi
 	fi
 
-	# Delete ip ss_spec_mangle table (if exists)
 	if $NFT list table ip ss_spec_mangle >/dev/null 2>&1; then
-		# Delete output chain
-		$NFT flush chain ip ss_spec_mangle output 2>/dev/null
-		$NFT delete chain ip ss_spec_mangle output 2>/dev/null
-
-		# Delete all chains
-		local CHAINS=$($NFT list table ip ss_spec_mangle | awk '/chain [a-zA-Z0-9_-]+/ {print $2}' | sort -u)
-		for chain in $CHAINS; do
-			$NFT flush chain ip ss_spec_mangle "$chain" 2>/dev/null
-			$NFT delete chain ip ss_spec_mangle "$chain" 2>/dev/null
-		done
-
-		# Delete all sets
-		local SETS=$($NFT list table ip ss_spec_mangle | awk '/set [a-zA-Z0-9_-]+/ {print $2}' | sort -u)
-		for setname in $SETS; do
-			$NFT flush set ip ss_spec_mangle "$setname" 2>/dev/null
-			$NFT delete set ip ss_spec_mangle "$setname" 2>/dev/null
-		done
-
-		# Delete entire table
-		$NFT delete table ip ss_spec_mangle 2>/dev/null
+		$NFT delete table ip ss_spec_mangle 2>/dev/null || failed=1
 	fi
 
-	# Delete ip ss_spec_filter table (if exists)
 	if $NFT list table ip ss_spec_filter >/dev/null 2>&1; then
-		# Delete forward chain
-		$NFT flush chain ip ss_spec_filter forward 2>/dev/null
-		$NFT delete chain ip ss_spec_filter forward 2>/dev/null
-
-		# Delete output chain
-		$NFT flush chain ip ss_spec_filter output 2>/dev/null
-		$NFT delete chain ip ss_spec_filter output 2>/dev/null
-
-		# Delete all chains
-		local CHAINS=$($NFT list table ip ss_spec_filter | awk '/chain [a-zA-Z0-9_-]+/ {print $2}' | sort -u)
-		for chain in $CHAINS; do
-			$NFT flush chain ip ss_spec_filter "$chain" 2>/dev/null
-			$NFT delete chain ip ss_spec_filter "$chain" 2>/dev/null
-		done
-
-		# Delete all sets
-		local SETS=$($NFT list table ip ss_spec_filter | awk '/set [a-zA-Z0-9_-]+/ {print $2}' | sort -u)
-		for setname in $SETS; do
-			$NFT flush set ip ss_spec_filter "$setname" 2>/dev/null
-			$NFT delete set ip ss_spec_filter "$setname" 2>/dev/null
-		done
-
-		# Delete entire table
-		$NFT delete table ip ss_spec_filter 2>/dev/null
+		$NFT delete table ip ss_spec_filter 2>/dev/null || failed=1
 	fi
 
-	# Delete policy routing mark rules
-	if ip rule show | grep -Eq "fwmark ${FWMARK}.*lookup 999"; then
-		ip rule del fwmark ${FWMARK} table 999 2>/dev/null
-	fi
-	if ip route show table 999 | grep -Eq "^local.*dev lo"; then
-		ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
+	# If deleting the shared inet table failed, try to remove the IPv6-owned
+	# chains and sets individually as a fallback.
+	if [ "$inet_table_cleanup" = "1" ]; then
+		ipv6_rules_cleanup || failed=1
 	fi
 
-	# Optional: force delete all ss_spec related sets (even if table was accidentally deleted)
-	for setname in ss_spec_lan_ac ss_spec_wan_ac ssr_gen_router \
-			china fplan bplan gmlan whitelist whitelist_domain blacklist gfwlist music; do
-		$NFT delete set inet ss_spec "$setname" 2>/dev/null
-		$NFT delete set ip ss_spec_mangle "$setname" 2>/dev/null
-		$NFT delete set ip ss_spec_filter "$setname" 2>/dev/null 
-	done
+	# Remove policy routes after removing the corresponding packet rules.
+	ipv6_policy_cleanup || failed=1
+	ipv4_policy_cleanup || failed=1
 
-	# Reset firewall include file
-	[ -n "$FWI" ] && echo '#!/bin/sh' >"$FWI"
+	if [ -n "$FWI" ]; then
+		printf '%s\n' '#!/bin/sh' > "$FWI" || failed=1
+	fi
 
-	# Cleanup persistence and runtime module files
 	if [ "$CLEANUP_PERSISTENCE" = "1" ]; then
-		cleanup_persistence_files
+		cleanup_persistence_files || failed=1
 	fi
 
-	loger 6 "Memory rules flushed successfully"
+	if [ "$failed" = "0" ]; then
+		loger 6 "Memory rules flushed successfully"
+	else
+		loger 3 "Some nftables SSRP resources could not be cleaned up"
+	fi
 
-	return 0
+	return "$failed"
 }
 
 flush_iptables_legacy() {
-	ipv6_rules_cleanup
-	ipv6_policy_cleanup
+	local failed=0
+
 	flush_iptables() {
-		local table=$1
-		local ipt="iptables -t $table"
-		local DAT
+		local table="$1"
+		local dat chains chain num table_failed=0
 
-		DAT=$(iptables-save -t $table 2>/dev/null)
+		dat=$(iptables-save -t "$table" 2>/dev/null) || return 1
+		[ -n "$dat" ] || return 0
 
-		[ -z "$DAT" ] && return 0
-
-		# 1. 解除所有引用 SS_SPEC* 链的规则
-		echo "$DAT" | grep -E "^-A .*SS_SPEC" | while read -r line; do
-			local chain rule
-			chain=$(echo "$line" | awk '{print $2}')
-			rule=$(echo "$line" | sed 's/^-A [^ ]* //')
-			[ -n "$chain" ] && [ -n "$rule" ] && \
-				eval "$ipt -D \"$chain\" $rule 2>/dev/null"
-		done
-
-		# 2. 删除带 TAG 或 mark 的残留规则（同样加上 eval）
-		echo "$DAT" | grep -E "^-A " | grep -E "$TAG|-m mark|--mark" | while read -r line; do
-			local chain rule
-			chain=$(echo "$line" | awk '{print $2}')
-			rule=$(echo "$line" | sed 's/^-A [^ ]* //')
-			[ -n "$chain" ] && [ -n "$rule" ] && \
-				eval "$ipt -D \"$chain\" $rule 2>/dev/null"
-		done
-
-		# 3. 删除 OUTPUT 链上针对 QUIC 的 MARK 规则
-		echo "$DAT" | grep -E "^-A OUTPUT .*--set-xmark.*${FWMARK}" | while read -r line; do
-			local chain rule
-			chain=$(echo "$line" | awk '{print $2}')
-			rule=$(echo "$line" | sed 's/^-A [^ ]* //')
-			[ -n "$chain" ] && [ -n "$rule" ] && \
-				eval "$ipt -D \"$chain\" $rule 2>/dev/null"
-		done
-
-		# 4. 提取所有以 SS_SPEC 开头的自定义链
-		local chains
-		chains=$(echo "$DAT" | awk '/^:SS_SPEC/{sub(/^:/,"",$1); print $1}')
-
-		# 5. 清空并彻底删除 SS_SPEC* 自定义链
+		# Remove rules targeting SSRP chains and legacy SSRP rules attached
+		# directly to built-in chains. The comment tag is SSRP-specific; do not
+		# match generic packet marks, which may be shared by other components.
+		chains=$(printf '%s\n' "$dat" | awk '/^:/ { sub(/^:/, "", $1); print $1 }')
 		for chain in $chains; do
-			$ipt -F "$chain" 2>/dev/null
-			$ipt -X "$chain" 2>/dev/null
-		done
+			local rules
+			rules=$(iptables -w -t "$table" -v -n -L "$chain" --line-numbers 2>/dev/null) || {
+				table_failed=1
+				continue
+			}
+			for num in $(printf '%s\n' "$rules" | awk -v tag="$TAG" '
+				$1 ~ /^[0-9]+$/ &&
+				($4 ~ /^SS_SPEC($|_)/ || (tag != "" && index($0, tag) > 0)) {
+					print $1
+				}
+			' | sort -rn); do
+				iptables -w -t "$table" -D "$chain" "$num" >/dev/null 2>&1 || table_failed=1
+			done
+			done
 
-		return 0
+		# Remove SSRP custom chains only after all direct references are gone.
+		chains=$(printf '%s\n' "$dat" | awk '/^:SS_SPEC/ { sub(/^:/, "", $1); print $1 }')
+		for chain in $chains; do
+			iptables -w -t "$table" -F "$chain" >/dev/null 2>&1 || table_failed=1
+		done
+		for chain in $chains; do
+			iptables -w -t "$table" -X "$chain" >/dev/null 2>&1 || table_failed=1
+		done
+		return "$table_failed"
 	}
 
-	# 依次对 nat 和 mangle 表执行清理
-	flush_iptables nat
-	flush_iptables mangle
-	flush_iptables filter
+	ipv6_rules_cleanup || failed=1
+	ipv6_policy_cleanup || failed=1
 
-	# 清理策略路由与路由表
-	if ip rule show | grep -Eiq "fwmark ${FWMARK}.*lookup 999"; then
-		ip rule del fwmark ${FWMARK} table 999 2>/dev/null
-	fi
-	if ip route show table 999 | grep -Eq "^local.*dev lo"; then
-		ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
-	fi
+	flush_iptables nat || failed=1
+	flush_iptables mangle || failed=1
+	flush_iptables filter || failed=1
+	ipv4_policy_cleanup || failed=1
 
-	# 清理 IPSET 集合（先 -F 清空，后 -X 销毁）
+	# Preserve original stop/restart semantics: flush and destroy all sets.
 	for setname in ss_spec_lan_ac ss_spec_wan_ac ssr_gen_router \
-			china fplan bplan gmlan whitelist blacklist gfwlist music; do
-		ipset -F "$setname" 2>/dev/null
-		ipset -X "$setname" 2>/dev/null
+			china fplan bplan gmlan whitelist whitelist_domain \
+			blacklist blacklist_domain gfwlist music; do
+		if ipset list "$setname" >/dev/null 2>&1; then
+			ipset flush "$setname" >/dev/null 2>&1 || failed=1
+			ipset destroy "$setname" >/dev/null 2>&1 || failed=1
+		fi
 	done
 
-	[ -n "$FWI" ] && echo '#!/bin/sh' >$FWI
-	return 0
+	if [ -n "$FWI" ]; then
+		printf '%s\n' '#!/bin/sh' > "$FWI" || failed=1
+	fi
+	if [ "$CLEANUP_PERSISTENCE" = "1" ]; then
+		cleanup_persistence_files || failed=1
+	fi
+	return "$failed"
 }
 
 ipset_r() {
@@ -477,171 +482,240 @@ ipset_r() {
 }
 
 ipset_nft() {
-	# Create nftables table and sets
-	if ! $NFT list table inet ss_spec >/dev/null 2>&1; then
-		$NFT add table inet ss_spec 2>/dev/null
-	fi
+	local setname chain ip xhttp_ips spec_ips
 
-	# Create necessary collections
+	# Table creation is mandatory; do not continue after a hidden failure.
+	if ! $NFT list table inet ss_spec >/dev/null 2>&1; then
+		$NFT add table inet ss_spec >/dev/null 2>&1 || {
+			loger 3 "Failed to create nftables table inet ss_spec"
+			return 1
+		}
+	fi
+	$NFT list table inet ss_spec >/dev/null 2>&1 || return 1
+
+	# Create and reset the shared-name sets exactly as the original restart
+	# flow requires. Every failure is propagated to the caller.
 	for setname in china gmlan fplan bplan whitelist blacklist music; do
 		if ! $NFT list set inet ss_spec "$setname" >/dev/null 2>&1; then
-			$NFT add set inet ss_spec "$setname" '{ type ipv4_addr; flags interval; auto-merge; }' 2>/dev/null
+			$NFT add set inet ss_spec "$setname" '{ type ipv4_addr; flags interval; auto-merge; }' >/dev/null 2>&1 || {
+				loger 3 "Failed to create nft set: $setname"
+				return 1
+			}
 		else
-			$NFT flush set inet ss_spec "$setname" 2>/dev/null
+			$NFT flush set inet ss_spec "$setname" >/dev/null 2>&1 || {
+				loger 3 "Failed to flush nft set: $setname"
+				return 1
+			}
 		fi
 	done
 
-	# DNS returns individual addresses; keep CIDR bypass entries in whitelist.
-	if ! $NFT list set inet ss_spec whitelist_domain >/dev/null 2>&1; then
-		$NFT add set inet ss_spec whitelist_domain '{ type ipv4_addr; }' 2>/dev/null
-	else
-		$NFT flush set inet ss_spec whitelist_domain 2>/dev/null
-	fi
+	for setname in whitelist_domain blacklist_domain; do
+		if ! $NFT list set inet ss_spec "$setname" >/dev/null 2>&1; then
+			$NFT add set inet ss_spec "$setname" '{ type ipv4_addr; }' >/dev/null 2>&1 || {
+				loger 3 "Failed to create nft set: $setname"
+				return 1
+			}
+		else
+			$NFT flush set inet ss_spec "$setname" >/dev/null 2>&1 || {
+				loger 3 "Failed to flush nft set: $setname"
+				return 1
+			}
+		fi
+	done
 
-	# Bulk import china ip list safely (avoid huge single element limitation)
+	# Bulk import China list; its exit status is part of this setup transaction.
 	if [ -f "$IGNORE_LIST" ]; then
-		SKIP_INET=1 /usr/share/shadowsocksr/chinaipset.sh "$IGNORE_LIST"
+		SKIP_INET=1 /usr/share/shadowsocksr/chinaipset.sh "$IGNORE_LIST" || {
+			loger 3 "Failed to import China IPv4 list"
+			return 1
+		}
 	fi
 
-	# Bulk import xhttp ip list into nft whitelist (server + shunt)
+	# Import XHTTP server/shunt addresses.
 	if [ -s "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
-		local xhttp_ips
 		xhttp_ips=$(
 			tr -d '\r' < "$xhttp_ip" |
-				grep -vE '^\s*#|^\s*$' |
+				grep -vE '^[[:space:]]*#|^[[:space:]]*$' |
 				grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' |
 				tr '\n' ',' |
 				sed 's/,$//'
-		)
-		[ -n "$xhttp_ips" ] && $NFT add element inet ss_spec whitelist "{ $xhttp_ips }" 2>/dev/null
+		) || return 1
+		if [ -n "$xhttp_ips" ]; then
+			$NFT add element inet ss_spec whitelist "{ $xhttp_ips }" >/dev/null 2>&1 || {
+				loger 3 "Failed to import XHTTP addresses into whitelist"
+				return 1
+			}
+		fi
 	fi
 
-	# Add IP addresses to sets
-	for ip in $LAN_GM_IP; do 
-		[ -n "$ip" ] && $NFT add element inet ss_spec gmlan "{ $ip }" 2>/dev/null
-	done
-	for ip in $LAN_FP_IP; do 
-		[ -n "$ip" ] && $NFT add element inet ss_spec fplan "{ $ip }" 2>/dev/null
-	done
-	for ip in $LAN_BP_IP; do 
-		[ -n "$ip" ] && $NFT add element inet ss_spec bplan "{ $ip }" 2>/dev/null
-	done
-	for ip in $WAN_BP_IP; do 
-		[ -n "$ip" ] && $NFT add element inet ss_spec whitelist "{ $ip }" 2>/dev/null
-	done
-	for ip in $WAN_FW_IP; do 
-		[ -n "$ip" ] && $NFT add element inet ss_spec blacklist "{ $ip }" 2>/dev/null
-	done
-
-	# Create main chains for WAN access control
-	for chain in ss_spec_wan_fw ss_spec_wan_ac; do
-		if ! $NFT list chain inet ss_spec $chain >/dev/null 2>&1; then
-			$NFT add chain inet ss_spec $chain
-		fi
-		$NFT flush chain inet ss_spec $chain
-	done
-
-	# Add basic rules
-	# BASIC RULES (exceptions first) — TCP
-	$NFT add rule inet ss_spec ss_spec_wan_ac meta mark 255 return 2>/dev/null
-	$NFT add rule inet ss_spec ss_spec_wan_ac meta l4proto tcp tcp dport 53 ip daddr 127.0.0.0/8 return
-	[ -n "$server" ] && $NFT add rule inet ss_spec ss_spec_wan_ac meta l4proto tcp tcp dport != 53 ip daddr "$server" return
-
-	# Access control: blacklist -> whitelist -> fplan/bplan — TCP
-	$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @whitelist return
-	$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @whitelist_domain return
-	# Music unlocking support
-	if $NFT list set inet ss_spec music >/dev/null 2>&1; then
-		$NFT add rule inet ss_spec ss_spec_wan_ac meta l4proto tcp ip daddr @music return
-	fi
-	$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @blacklist jump ss_spec_wan_fw
-	$NFT add rule inet ss_spec ss_spec_wan_ac ip saddr @fplan jump ss_spec_wan_fw
-	$NFT add rule inet ss_spec ss_spec_wan_ac ip saddr @bplan return
-
-
-	# Set up mode-specific rules
-	case "$RUNMODE" in
-	router)
-		if ! $NFT list set inet ss_spec ss_spec_wan_ac >/dev/null 2>&1; then
-			$NFT add set inet ss_spec ss_spec_wan_ac '{ type ipv4_addr; flags interval; auto-merge; }'
-		else
-			$NFT flush set inet ss_spec ss_spec_wan_ac 2>/dev/null
-		fi
-		# Add special IP ranges to WAN AC set
-		for ip in $(gen_spec_iplist); do
-			[ -n "$ip" ] && $NFT add element inet ss_spec ss_spec_wan_ac "{ $ip }" 2>/dev/null
+	for setname in gmlan fplan bplan; do
+		case "$setname" in
+		gmlan) spec_ips="$LAN_GM_IP" ;;
+		fplan) spec_ips="$LAN_FP_IP" ;;
+		bplan) spec_ips="$LAN_BP_IP" ;;
+		esac
+		for ip in $spec_ips; do
+			[ -n "$ip" ] || continue
+			$NFT add element inet ss_spec "$setname" "{ $ip }" >/dev/null 2>&1 || {
+				loger 3 "Failed to add $ip to nft set $setname"
+				return 1
+			}
 		done
+	done
+	for ip in $WAN_BP_IP; do
+		[ -n "$ip" ] || continue
+		$NFT add element inet ss_spec whitelist "{ $ip }" >/dev/null 2>&1 || return 1
+	done
+	for ip in $WAN_FW_IP; do
+		[ -n "$ip" ] || continue
+		$NFT add element inet ss_spec blacklist "{ $ip }" >/dev/null 2>&1 || return 1
+	done
 
-		$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @ss_spec_wan_ac return
-		$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @china return
-		if $NFT list chain inet ss_spec ss_spec_wan_ac >/dev/null 2>&1; then
-			$NFT add rule inet ss_spec ss_spec_wan_ac ip saddr @gmlan ip daddr != @china jump ss_spec_wan_fw
-			$NFT add rule inet ss_spec ss_spec_wan_ac jump ss_spec_wan_fw
+	# The chain and set must have distinct names in the same nft table.
+	for chain in ss_spec_wan_fw ss_spec_wan_ac_chain; do
+		if ! $NFT list chain inet ss_spec "$chain" >/dev/null 2>&1; then
+			$NFT add chain inet ss_spec "$chain" >/dev/null 2>&1 || return 1
 		fi
-		;;
-	gfw)
-		if ! $NFT list set inet ss_spec gfwlist >/dev/null 2>&1; then
-			$NFT add set inet ss_spec gfwlist '{ type ipv4_addr; flags interval; auto-merge; }' 2>/dev/null
-		fi
-		$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @china return
-		$NFT add rule inet ss_spec ss_spec_wan_ac ip daddr @gfwlist jump ss_spec_wan_fw
-		$NFT add rule inet ss_spec ss_spec_wan_ac ip saddr @gmlan ip daddr != @china jump ss_spec_wan_fw
-		;;
-	all)
-		if $NFT list chain inet ss_spec ss_spec_wan_fw >/dev/null 2>&1; then
-			$NFT add rule inet ss_spec ss_spec_wan_ac jump ss_spec_wan_fw
-		fi
+		$NFT flush chain inet ss_spec "$chain" >/dev/null 2>&1 || return 1
+	done
+
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain meta mark 255 return >/dev/null 2>&1 || return 1
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain meta l4proto tcp tcp dport 53 ip daddr 127.0.0.0/8 return >/dev/null 2>&1 || return 1
+	case "$server" in
+	*.*.*.*)
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain meta l4proto tcp tcp dport != 53 ip daddr "$server" return >/dev/null 2>&1 || return 1
 		;;
 	esac
 
-	return $?
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @blacklist jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @blacklist_domain jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @whitelist return >/dev/null 2>&1 || return 1
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @whitelist_domain return >/dev/null 2>&1 || return 1
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain meta l4proto tcp ip daddr @music return >/dev/null 2>&1 || return 1
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip saddr @fplan jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+	$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip saddr @bplan return >/dev/null 2>&1 || return 1
+
+	case "$RUNMODE" in
+	router)
+		if ! $NFT list set inet ss_spec ss_spec_wan_ac >/dev/null 2>&1; then
+			$NFT add set inet ss_spec ss_spec_wan_ac '{ type ipv4_addr; flags interval; auto-merge; }' >/dev/null 2>&1 || return 1
+		else
+			$NFT flush set inet ss_spec ss_spec_wan_ac >/dev/null 2>&1 || return 1
+		fi
+		spec_ips=$(gen_spec_iplist) || return 1
+		for ip in $spec_ips; do
+			[ -n "$ip" ] || continue
+			$NFT add element inet ss_spec ss_spec_wan_ac "{ $ip }" >/dev/null 2>&1 || {
+				loger 3 "Failed to add special range $ip to ss_spec_wan_ac"
+				return 1
+			}
+		done
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @ss_spec_wan_ac return >/dev/null 2>&1 || return 1
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @china return >/dev/null 2>&1 || return 1
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip saddr @gmlan ip daddr != @china jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+		;;
+	gfw)
+		if ! $NFT list set inet ss_spec gfwlist >/dev/null 2>&1; then
+			$NFT add set inet ss_spec gfwlist '{ type ipv4_addr; }' >/dev/null 2>&1 || return 1
+		fi
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @china return >/dev/null 2>&1 || return 1
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip daddr @gfwlist jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain ip saddr @gmlan ip daddr != @china jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+		;;
+	all)
+		$NFT add rule inet ss_spec ss_spec_wan_ac_chain jump ss_spec_wan_fw >/dev/null 2>&1 || return 1
+		;;
+	*)
+		loger 3 "Unsupported RUNMODE: $RUNMODE"
+		return 1
+		;;
+	esac
+
+	return 0
+}
+
+ipset_add_ipv4_list() {
+	local setname="$1"
+	shift
+	local ip
+	for ip in "$@"; do
+		case "$ip" in
+		''|*:*|\#*) continue ;;
+		*) ipset add "$setname" "$ip" -exist >/dev/null 2>&1 || return 1 ;;
+		esac
+	done
 }
 
 ipset_iptables() {
-	[ -f "$IGNORE_LIST" ] && /usr/share/shadowsocksr/chinaipset.sh "$IGNORE_LIST"
+	# Ensure china ipset exists even if china_ssr.txt is missing/empty
+	ipset create china hash:net -exist 2>/dev/null || return 1
+	if [ -f "$IGNORE_LIST" ]; then
+		/usr/share/shadowsocksr/chinaipset.sh "$IGNORE_LIST" || {
+			loger 3 "Failed to import China IPv4 list into ipset"
+			return 1
+		}
+	fi
+
+	for setname in gmlan fplan bplan whitelist blacklist; do
+		ipset create "$setname" hash:net -exist 2>/dev/null || return 1
+		ipset flush "$setname" 2>/dev/null || return 1
+	done
+	for setname in whitelist_domain blacklist_domain; do
+		ipset create "$setname" hash:ip -exist 2>/dev/null || return 1
+		ipset flush "$setname" 2>/dev/null || return 1
+	done
+
+	ipset_add_ipv4_list gmlan $LAN_GM_IP || return 1
+	ipset_add_ipv4_list fplan $LAN_FP_IP || return 1
+	ipset_add_ipv4_list bplan $LAN_BP_IP || return 1
+	ipset_add_ipv4_list whitelist $WAN_BP_IP || return 1
+	ipset_add_ipv4_list blacklist $WAN_FW_IP || return 1
+
+	if [ -s "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
+		while IFS= read -r ip || [ -n "$ip" ]; do
+			ip=$(printf '%s' "$ip" | tr -d '\r' | sed 's/#.*//; s/[[:space:]]//g')
+			case "$ip" in
+				''|*:*) continue ;;
+				*.*.*.*) ipset add whitelist "$ip" -exist >/dev/null 2>&1 ;;
+			esac
+		done < "$xhttp_ip"
+	fi
 
 	$IPT -N SS_SPEC_WAN_AC 2>/dev/null
 	$IPT -F SS_SPEC_WAN_AC
 
+	# Append rules in strict top-to-bottom priority order (matching ipset_nft)
 	$IPT -A SS_SPEC_WAN_AC -m mark --mark 255 -j RETURN
-
 	$IPT -A SS_SPEC_WAN_AC -p tcp --dport 53 -d 127.0.0.0/8 -j RETURN
-	[ -n "$server" ] && $IPT -A SS_SPEC_WAN_AC -p tcp ! --dport 53 -d "$server" -j RETURN
+	case "$server" in
+	*.*.*.*)
+		$IPT -A SS_SPEC_WAN_AC -p tcp ! --dport 53 -d "$server" -j RETURN
+		;;
+	esac
+	case "$SERVER" in
+	*.*.*.*)
+		[ "$server" != "$SERVER" ] && ipset add whitelist "$SERVER" -exist >/dev/null 2>&1
+		;;
+	esac
 
-	ipset -N whitelist hash:net 2>/dev/null
-	if [ -s "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
-		while IFS= read -r ip || [ -n "$ip" ]; do
-			ip=$(printf '%s' "$ip" | tr -d '\r')
-			case "$ip" in
-				''|\#*) continue ;;
-			esac
-			ipset add whitelist "$ip" -exist >/dev/null 2>&1
-		done < "$xhttp_ip"
-	fi
-	for ip in $WAN_BP_IP; do ipset -! add whitelist "$ip"; done
-	[ -n "$SERVER" ] && [ "$server" != "$SERVER" ] && ipset -! add whitelist "$SERVER" >/dev/null 2>&1
-	$IPT -A SS_SPEC_WAN_AC -m set --match-set whitelist dst -j RETURN
-	if [ $(ipset list music -name -quiet | grep music) ]; then
-		$IPT -A SS_SPEC_WAN_AC -m set --match-set music dst -j RETURN 2>/dev/null
-	fi
-	ipset -N blacklist hash:net 2>/dev/null
-	for ip in $WAN_FW_IP; do ipset -! add blacklist "$ip"; done
+	# Access control: blacklist -> whitelist -> fplan -> bplan -> music
 	$IPT -A SS_SPEC_WAN_AC -m set --match-set blacklist dst -j SS_SPEC_WAN_FW
-	ipset -N fplan hash:net 2>/dev/null
-	for ip in $LAN_FP_IP; do ipset -! add fplan "$ip"; done
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set blacklist_domain dst -j SS_SPEC_WAN_FW
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set whitelist dst -j RETURN
+	$IPT -A SS_SPEC_WAN_AC -m set --match-set whitelist_domain dst -j RETURN
 	$IPT -A SS_SPEC_WAN_AC -m set --match-set fplan src -j SS_SPEC_WAN_FW
-
-	ipset -N bplan hash:net 2>/dev/null
-	for ip in $LAN_BP_IP; do ipset -! add bplan "$ip"; done
 	$IPT -A SS_SPEC_WAN_AC -m set --match-set bplan src -j RETURN
 
-	ipset -N gmlan hash:net 2>/dev/null
-	for ip in $LAN_GM_IP; do ipset -! add gmlan "$ip"; done
+	if ipset list music -name -quiet >/dev/null 2>&1; then
+		$IPT -A SS_SPEC_WAN_AC -m set --match-set music dst -j RETURN 2>/dev/null
+	fi
 
 	case "$RUNMODE" in
 	router)
+		ipset create ss_spec_wan_ac hash:net -exist 2>/dev/null || return 1
+		ipset flush ss_spec_wan_ac 2>/dev/null
 		ipset -! -R <<-EOF || return 1
-			create ss_spec_wan_ac hash:net
 			$(gen_spec_iplist | sed -e "s/^/add ss_spec_wan_ac /")
 		EOF
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set ss_spec_wan_ac dst -j RETURN
@@ -650,7 +724,7 @@ ipset_iptables() {
 		$IPT -A SS_SPEC_WAN_AC -j SS_SPEC_WAN_FW
 		;;
 	gfw)
-		ipset -N gfwlist hash:net 2>/dev/null
+		ipset create gfwlist hash:net -exist 2>/dev/null || return 1
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set china dst -j RETURN
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set gfwlist dst -j SS_SPEC_WAN_FW
 		$IPT -A SS_SPEC_WAN_AC -m set --match-set gmlan src -m set ! --match-set china dst -j SS_SPEC_WAN_FW
@@ -660,7 +734,7 @@ ipset_iptables() {
 		;;
 	esac
 
-	return $?
+	return 0
 }
 
 fw_rule() {
@@ -672,62 +746,76 @@ fw_rule() {
 	return $?
 }
 
+# Execute a state-changing nft command with quiet stderr. Callers must check
+# the return value immediately; this keeps failures visible to the rule builder.
+nft_apply() {
+	$NFT "$@" 2>/dev/null
+}
+
 fw_rule_nft() {
-	# Always flush the chain first to avoid accumulating duplicate
-	# rules when grep below cannot match nft's reformatted output.
+	# Ensure the chain exists and flush old rules.
 	if ! $NFT list chain inet ss_spec ss_spec_wan_fw >/dev/null 2>&1; then
-		$NFT add chain inet ss_spec ss_spec_wan_fw 2>/dev/null
+		nft_apply add chain inet ss_spec ss_spec_wan_fw || return 1
 	fi
-	$NFT flush chain inet ss_spec ss_spec_wan_fw 2>/dev/null
+	nft_apply flush chain inet ss_spec ss_spec_wan_fw || return 1
 
 	# NOTE: Fake-IP TCP redirect is intentionally NOT added here.
-	# It is handled earlier in ac_rule_nft() (ss_spec_prerouting),
-	# so a rule here would never match and is redundant.
+	# It is handled earlier in ac_rule_nft() (ss_spec_prerouting).
 
-	# redirect/translation: when PROXY_PORTS present, redirect those tcp ports to local_port
+	# Redirect configured TCP ports, or all TCP ports when PROXY_PORTS is empty.
 	if [ -n "$PROXY_PORTS" ]; then
-		PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //')
+		PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //; s/:/-/g')
 		if [ -n "$PORTS_ARGS" ]; then
 			TCP_RULE="meta l4proto tcp tcp dport { $PORTS_ARGS } counter redirect to :$local_port"
 		else
 			TCP_RULE="meta l4proto tcp counter redirect to :$local_port"
 		fi
 	else
-		# default: redirect everything except ssh(22)
-		TCP_RULE="meta l4proto tcp tcp dport != 22 counter redirect to :$local_port"
+		# Redirect all TCP ports, including SSH (22).
+		TCP_RULE="meta l4proto tcp counter redirect to :$local_port"
 	fi
 
-	# add TCP rule to fw chain if not exists (use -F exact match)
-	if ! $NFT add rule inet ss_spec ss_spec_wan_fw $TCP_RULE 2>/dev/null; then
+	if ! nft_apply add rule inet ss_spec ss_spec_wan_fw $TCP_RULE; then
 		loger 3 "Can't redirect TCP, please check nftables."
 		return 1
 	fi
 
-	return $?
+	return 0
 }
 
 fw_rule_iptables() {
-	# Create TCP chain in NAT table
+	# Create TCP chain in NAT table.
 	$IPT -N SS_SPEC_WAN_FW 2>/dev/null
-	$IPT -F SS_SPEC_WAN_FW
+	$IPT -F SS_SPEC_WAN_FW || return 1
 
 	for net in \
 		0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
 		172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
 	do
-		$IPT -A SS_SPEC_WAN_FW -d "$net" -j RETURN
+		$IPT -A SS_SPEC_WAN_FW -d "$net" -j RETURN || return 1
 	done
 
 	if [ "$ENABLE_FAKE_IP" = "1" ]; then
-		$IPT -A SS_SPEC_WAN_FW -d 198.18.0.0/16 -p tcp -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
+		$IPT -A SS_SPEC_WAN_FW -d 198.18.0.0/16 -p tcp \
+			-j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG" || return 1
 	fi
 
-	$IPT -A SS_SPEC_WAN_FW -p tcp $PROXY_PORTS -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG" 2>/dev/null || {
-		loger 3 "Can't redirect TCP, please check the iptables."
-		exit 1
-	}
+	if [ -n "$PROXY_PORTS" ]; then
+		$IPT -A SS_SPEC_WAN_FW -p tcp $PROXY_PORTS \
+			-j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG" 2>/dev/null || {
+			loger 3 "Can't redirect TCP, please check the iptables."
+			return 1
+		}
+	else
+		# Redirect all TCP ports, including SSH (22).
+		$IPT -A SS_SPEC_WAN_FW -p tcp \
+			-j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG" 2>/dev/null || {
+			loger 3 "Can't redirect TCP, please check the iptables."
+			return 1
+		}
+	fi
 
-	return $?
+	return 0
 }
 
 ac_rule() {
@@ -745,13 +833,13 @@ ac_rule_nft() {
 	if [ -n "$LAN_AC_IP" ]; then
 		# Create LAN access control set if needed
 		if ! $NFT list set inet ss_spec ss_spec_lan_ac >/dev/null 2>&1; then
-			$NFT add set inet ss_spec ss_spec_lan_ac '{ type ipv4_addr; flags interval; }' 2>/dev/null
+			nft_apply add set inet ss_spec ss_spec_lan_ac '{ type ipv4_addr; flags interval; }' || return 1
 		else
-			$NFT flush set inet ss_spec ss_spec_lan_ac 2>/dev/null
+			nft_apply flush set inet ss_spec ss_spec_lan_ac || return 1
 		fi
 
 		for ip in ${LAN_AC_IP#?}; do
-			[ -n "$ip" ] && $NFT add element inet ss_spec ss_spec_lan_ac "{ $ip }" 2>/dev/null
+			if [ -n "$ip" ]; then nft_apply add element inet ss_spec ss_spec_lan_ac "{ $ip }" || return 1; fi
 		done
 
 		case "${LAN_AC_IP%${LAN_AC_IP#?}}" in
@@ -770,19 +858,19 @@ ac_rule_nft() {
 
 	# Create ss_spec_prerouting tcp chain
 	if ! $NFT list chain inet ss_spec ss_spec_prerouting >/dev/null 2>&1; then
-		$NFT add chain inet ss_spec ss_spec_prerouting '{ type nat hook prerouting priority 0; policy accept; }'
+		nft_apply add chain inet ss_spec ss_spec_prerouting '{ type nat hook prerouting priority 0; policy accept; }' || return 1
 	fi
-	$NFT flush chain inet ss_spec ss_spec_prerouting 2>/dev/null
-	$NFT add rule inet ss_spec ss_spec_prerouting meta nfproto ipv6 return
+	nft_apply flush chain inet ss_spec ss_spec_prerouting || return 1
+	nft_apply add rule inet ss_spec ss_spec_prerouting meta nfproto ipv6 return || return 1
 
 	# Fake-IP 重定向处理 (引入 Interface 匹配，防止 WAN 口越权)
 	if [ "$ENABLE_FAKE_IP" = "1" ]; then
 		if [ -z "$Interface" ]; then
 			if [ -n "$MATCH_SET" ]; then
-				$NFT add rule inet ss_spec ss_spec_prerouting ip daddr 198.18.0.0/16 $MATCH_SET meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
+				nft_apply add rule inet ss_spec ss_spec_prerouting ip daddr 198.18.0.0/16 $MATCH_SET meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" || return 1
 				# $NFT add rule inet ss_spec ss_spec_prerouting ip daddr 198.18.0.0/16 $MATCH_SET meta l4proto udp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
 			else
-				$NFT add rule inet ss_spec ss_spec_prerouting ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
+				nft_apply add rule inet ss_spec ss_spec_prerouting ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" || return 1
 				# $NFT add rule inet ss_spec ss_spec_prerouting ip daddr 198.18.0.0/16 meta l4proto udp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
 			fi
 		else
@@ -790,10 +878,10 @@ ac_rule_nft() {
 				local IFNAME=$(get_real_ifname "$name")
 				if [ -n "$IFNAME" ]; then
 					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 $MATCH_SET meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 $MATCH_SET meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" || return 1
 						# $NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 $MATCH_SET meta l4proto udp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
 					else
-						$NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" || return 1
 						# $NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 meta l4proto udp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
 					fi
 				fi
@@ -804,7 +892,7 @@ ac_rule_nft() {
 	# Exclude special local addresses
 	if $NFT list chain inet ss_spec ss_spec_prerouting >/dev/null 2>&1; then
 		for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
-			$NFT add rule inet ss_spec ss_spec_prerouting ip daddr $net return 2>/dev/null
+			nft_apply add rule inet ss_spec ss_spec_prerouting ip daddr $net return || return 1
 		done
 	fi
 
@@ -815,32 +903,59 @@ ac_rule_nft() {
 	#	done
 	#fi
 
-	# Block UDP port 443 when TPROXY not Enable
+	# Block UDP port 443 (and Fake-IP UDP) when TPROXY is not enabled.
+	# REJECT is illegal in a type nat prerouting chain, so place it in
+	# ip ss_spec_filter (type filter hook forward / output).
 	if [ -z "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
-		# Add UDP 443 block rule
-		if [ -z "$Interface" ]; then
-			if [ -n "$MATCH_SET" ]; then
-				$NFT add rule inet ss_spec ss_spec_prerouting meta l4proto udp $MATCH_SET udp dport 443 reject with icmp type port-unreachable comment "\"$TAG\"" 2>/dev/null
+		if ! $NFT list table ip ss_spec_filter >/dev/null 2>&1; then
+			nft_apply add table ip ss_spec_filter || return 1
+		fi
+		if [ -n "$LAN_AC_IP" ]; then
+			if ! $NFT list set ip ss_spec_filter ss_spec_lan_ac >/dev/null 2>&1; then
+				nft_apply add set ip ss_spec_filter ss_spec_lan_ac '{ type ipv4_addr; flags interval; auto-merge; }' || return 1
 			else
-				$NFT add rule inet ss_spec ss_spec_prerouting meta l4proto udp udp dport 443 reject with icmp type port-unreachable comment "\"$TAG\"" 2>/dev/null
+				nft_apply flush set ip ss_spec_filter ss_spec_lan_ac || return 1
 			fi
+			for ip in ${LAN_AC_IP#?}; do
+				case "$ip" in ''|*:*) continue ;; esac
+				nft_apply add element ip ss_spec_filter ss_spec_lan_ac "{ $ip }" || return 1
+			done
+		fi
+		if ! $NFT list chain ip ss_spec_filter forward >/dev/null 2>&1; then
+			nft_apply add chain ip ss_spec_filter forward '{ type filter hook forward priority filter; policy accept; }' || return 1
+		else
+			nft_apply flush chain ip ss_spec_filter forward || return 1
+		fi
+		if [ -z "$Interface" ]; then
+			if [ "$ENABLE_FAKE_IP" = "1" ]; then
+				nft_apply add rule ip ss_spec_filter forward meta l4proto udp $MATCH_SET ip daddr 198.18.0.0/16 reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
+			fi
+			nft_apply add rule ip ss_spec_filter forward meta l4proto udp $MATCH_SET udp dport 443 reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
 		else
 			for name in $Interface; do
 				local IFNAME=$(get_real_ifname "$name")
 				if [ -n "$IFNAME" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" meta l4proto udp $MATCH_SET udp dport 443 reject with icmp type port-unreachable comment "\"$TAG\"" 2>/dev/null
-					else
-						$NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" meta l4proto udp udp dport 443 reject with icmp type port-unreachable comment "\"$TAG\"" 2>/dev/null
+					if [ "$ENABLE_FAKE_IP" = "1" ]; then
+						nft_apply add rule ip ss_spec_filter forward meta iifname "$IFNAME" meta l4proto udp $MATCH_SET ip daddr 198.18.0.0/16 reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
 					fi
+					nft_apply add rule ip ss_spec_filter forward meta iifname "$IFNAME" meta l4proto udp $MATCH_SET udp dport 443 reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
 				fi
 			done
+		fi
+		if [ "$ENABLE_FAKE_IP" = "1" ] && { [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; }; then
+			if ! $NFT list chain ip ss_spec_filter output >/dev/null 2>&1; then
+				nft_apply add chain ip ss_spec_filter output '{ type filter hook output priority filter; policy accept; }' || return 1
+			else
+				nft_apply flush chain ip ss_spec_filter output || return 1
+			fi
+			nft_apply add rule ip ss_spec_filter output meta mark 255 return comment "\"$TAG\"" || return 1
+			nft_apply add rule ip ss_spec_filter output meta l4proto udp ip daddr 198.18.0.0/16 reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
 		fi
 	fi
 
 	# Build a rule in the prerouting hook chain that jumps to business chain with conditions
 	if [ -n "$PROXY_PORTS" ]; then
-		PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //')
+		PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //; s/:/-/g')
 		if [ -n "$PORTS_ARGS" ]; then
 			TCP_EXT_ARGS="meta l4proto tcp tcp dport { $PORTS_ARGS }"
 		fi
@@ -852,9 +967,9 @@ ac_rule_nft() {
 		# generic prerouting jump already exists (see ipset_nft), but if we have MATCH_SET_CONDITION we add a more specific rule
 		if [ -n "$MATCH_SET" ]; then
 			# add a more specific rule at the top of ss_spec_prerouting
-			$NFT add rule inet ss_spec ss_spec_prerouting $TCP_EXT_ARGS $MATCH_SET jump ss_spec_wan_ac comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule inet ss_spec ss_spec_prerouting $TCP_EXT_ARGS $MATCH_SET jump ss_spec_wan_ac_chain comment "\"$TAG\"" || return 1
 		else
-			$NFT add rule inet ss_spec ss_spec_prerouting $TCP_EXT_ARGS jump ss_spec_wan_ac comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule inet ss_spec ss_spec_prerouting $TCP_EXT_ARGS jump ss_spec_wan_ac_chain comment "\"$TAG\"" || return 1
 		fi
 	else
 		# For each Interface, find its actual ifname and add an iifname-limited prerouting rule
@@ -862,9 +977,9 @@ ac_rule_nft() {
 			local IFNAME=$(get_real_ifname "$name")
 			if [ -n "$IFNAME" ]; then
 				if [ -n "$MATCH_SET" ]; then
-					$NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" $TCP_EXT_ARGS $MATCH_SET jump ss_spec_wan_ac comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" $TCP_EXT_ARGS $MATCH_SET jump ss_spec_wan_ac_chain comment "\"$TAG\"" || return 1
 				else
-					$NFT add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" $TCP_EXT_ARGS jump ss_spec_wan_ac comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule inet ss_spec ss_spec_prerouting meta iifname "$IFNAME" $TCP_EXT_ARGS jump ss_spec_wan_ac_chain comment "\"$TAG\"" || return 1
 				fi
 			fi
 		done
@@ -873,21 +988,21 @@ ac_rule_nft() {
 	1)
 		# Create ss_spec_output tcp chain
 		if ! $NFT list chain inet ss_spec ss_spec_output >/dev/null 2>&1; then
-			$NFT add chain inet ss_spec ss_spec_output '{ type nat hook output priority 0; policy accept; }'
+			nft_apply add chain inet ss_spec ss_spec_output '{ type nat hook output priority 0; policy accept; }' || return 1
 		fi
-		$NFT flush chain inet ss_spec ss_spec_output 2>/dev/null
-		$NFT add rule inet ss_spec ss_spec_output meta nfproto ipv6 return
-		$NFT add rule inet ss_spec ss_spec_output meta mark 255 return 2>/dev/null
+		nft_apply flush chain inet ss_spec ss_spec_output || return 1
+		nft_apply add rule inet ss_spec ss_spec_output meta nfproto ipv6 return || return 1
+		nft_apply add rule inet ss_spec ss_spec_output meta mark 255 return || return 1
 
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$NFT add rule inet ss_spec ss_spec_output ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule inet ss_spec ss_spec_output ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" || return 1
 			# $NFT add rule inet ss_spec ss_spec_output ip daddr 198.18.0.0/16 meta l4proto udp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
 		fi
 		
 		# Exclude special local addresses
 		if $NFT list chain inet ss_spec ss_spec_output >/dev/null 2>&1; then
 			for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
-				$NFT add rule inet ss_spec ss_spec_output ip daddr $net return 2>/dev/null
+				nft_apply add rule inet ss_spec ss_spec_output ip daddr $net return || return 1
 			done
 		fi
 
@@ -899,42 +1014,42 @@ ac_rule_nft() {
 		#fi
 
 		# create output hook chain & route output traffic into router chain
-		$NFT add rule inet ss_spec ss_spec_output $TCP_EXT_ARGS jump ss_spec_wan_ac comment "\"$TAG\"" 2>/dev/null
+		nft_apply add rule inet ss_spec ss_spec_output $TCP_EXT_ARGS jump ss_spec_wan_ac_chain comment "\"$TAG\"" || return 1
 		;;
 	2)
 		# Create ss_spec_output tcp chain
 		if ! $NFT list chain inet ss_spec ss_spec_output >/dev/null 2>&1; then
-			$NFT add chain inet ss_spec ss_spec_output '{ type nat hook output priority 0; policy accept; }'
+			nft_apply add chain inet ss_spec ss_spec_output '{ type nat hook output priority 0; policy accept; }' || return 1
 		fi
-		$NFT flush chain inet ss_spec ss_spec_output 2>/dev/null
-		$NFT add rule inet ss_spec ss_spec_output meta nfproto ipv6 return
-		$NFT add rule inet ss_spec ss_spec_output meta mark 255 return 2>/dev/null
+		nft_apply flush chain inet ss_spec ss_spec_output || return 1
+		nft_apply add rule inet ss_spec ss_spec_output meta nfproto ipv6 return || return 1
+		nft_apply add rule inet ss_spec ss_spec_output meta mark 255 return || return 1
 
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$NFT add rule inet ss_spec ss_spec_output ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule inet ss_spec ss_spec_output ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :$local_port comment "\"$TAG\"" || return 1
 			# $NFT add rule inet ss_spec ss_spec_output ip daddr 198.18.0.0/16 meta l4proto udp redirect to :$local_port comment "\"$TAG\"" 2>/dev/null
 		fi
 		
 		# Exclude special local addresses
 		if $NFT list chain inet ss_spec ss_spec_output >/dev/null 2>&1; then
 			for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
-				$NFT add rule inet ss_spec ss_spec_output ip daddr $net return 2>/dev/null
+				nft_apply add rule inet ss_spec ss_spec_output ip daddr $net return || return 1
 			done
 		fi
 
 		# router mode output chain: create ssr_gen_router set & router chain
-		$NFT add set inet ss_spec ssr_gen_router '{ type ipv4_addr; flags interval; }' 2>/dev/null
+		nft_apply add set inet ss_spec ssr_gen_router '{ type ipv4_addr; flags interval; }' || return 1
 		for ip in $(gen_spec_iplist); do
-			[ -n "$ip" ] && $NFT add element inet ss_spec ssr_gen_router "{ $ip }" 2>/dev/null
+			if [ -n "$ip" ]; then nft_apply add element inet ss_spec ssr_gen_router "{ $ip }" || return 1; fi
 		done
 		if ! $NFT list chain inet ss_spec ss_spec_router >/dev/null 2>&1; then
-			$NFT add chain inet ss_spec ss_spec_router 2>/dev/null
+			nft_apply add chain inet ss_spec ss_spec_router || return 1
 		fi
-		$NFT flush chain inet ss_spec ss_spec_router 2>/dev/null
-		$NFT add rule inet ss_spec ss_spec_router meta mark 255 return 2>/dev/null
-		$NFT add rule inet ss_spec ss_spec_router ip daddr @ssr_gen_router return 2>/dev/null
-		$NFT add rule inet ss_spec ss_spec_router jump ss_spec_wan_fw 2>/dev/null
-		$NFT add rule inet ss_spec ss_spec_output $TCP_EXT_ARGS jump ss_spec_router comment "\"$TAG\"" 2>/dev/null
+		nft_apply flush chain inet ss_spec ss_spec_router || return 1
+		nft_apply add rule inet ss_spec ss_spec_router meta mark 255 return || return 1
+		nft_apply add rule inet ss_spec ss_spec_router ip daddr @ssr_gen_router return || return 1
+		nft_apply add rule inet ss_spec ss_spec_router jump ss_spec_wan_fw || return 1
+		nft_apply add rule inet ss_spec ss_spec_output $TCP_EXT_ARGS jump ss_spec_router comment "\"$TAG\"" || return 1
 		;;
 	esac
 	return 0
@@ -942,6 +1057,14 @@ ac_rule_nft() {
 
 ac_rule_iptables() {
 	local MATCH_SET=""
+	local ipt_filter="iptables -w -t filter"
+	local TCP_PORT_ARGS=""
+
+	# 按 PROXY_PORTS 构造 TCP 端口匹配参数（与 ac_rule_nft 的 TCP 端口参数语义一致）
+	if [ -n "$PROXY_PORTS" ]; then
+		TCP_PORT_ARGS="$PROXY_PORTS"
+	fi
+
 	if [ -n "$LAN_AC_IP" ]; then
 		case "${LAN_AC_IP%${LAN_AC_IP#?}}" in
 		w | W)
@@ -955,121 +1078,116 @@ ac_rule_iptables() {
 			return 2
 			;;
 		esac
+	fi
+	ipset create ss_spec_lan_ac hash:net -exist 2>/dev/null || return 1
+	ipset flush ss_spec_lan_ac 2>/dev/null
+	ipset_add_ipv4_list ss_spec_lan_ac ${LAN_AC_IP#?}
 
-		local ip_list="${LAN_AC_IP#?}"
-		ipset -! create ss_spec_lan_ac hash:net 2>/dev/null
-		ipset flush ss_spec_lan_ac 2>/dev/null
-		if [ -n "$ip_list" ]; then
-			for ip in $ip_list; do
-				ipset add ss_spec_lan_ac "$ip" 2>/dev/null
+	# 2. PREROUTING 链处理（使用自定义链 SS_SPEC_PREROUTING + 单条跳转，
+	#    防止防火墙重载 gen_include_iptables 反转规则顺序）
+	$IPT -N SS_SPEC_PREROUTING 2>/dev/null
+	$IPT -F SS_SPEC_PREROUTING
+
+	# 2a. 先拦截 Fake-IP 流量 (198.18.0.0/16)，受 Interface 和 LAN_AC 控制
+	if [ "$ENABLE_FAKE_IP" = "1" ]; then
+		if [ -z "$Interface" ]; then
+			$IPT -A SS_SPEC_PREROUTING -p tcp -d 198.18.0.0/16 $MATCH_SET -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
+		else
+			for name in $Interface; do
+				local IFNAME=$(get_real_ifname "$name")
+				if [ -n "$IFNAME" ]; then
+					$IPT -A SS_SPEC_PREROUTING ${IFNAME:+-i $IFNAME} -p tcp -d 198.18.0.0/16 $MATCH_SET -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
+				fi
 			done
 		fi
 	fi
 
-	# 2. PREROUTING 链处理
+	# 2b. 常规 TCP 流量跳转到 SS_SPEC_WAN_AC
 	if [ -z "$Interface" ]; then
-		# Global rules
 		if [ -n "$MATCH_SET" ]; then
-			$IPT -I PREROUTING 1 -p tcp $EXT_ARGS $MATCH_SET -m comment --comment "$TAG" -j SS_SPEC_WAN_AC
+			$IPT -A SS_SPEC_PREROUTING -p tcp $TCP_PORT_ARGS $MATCH_SET -j SS_SPEC_WAN_AC
 		else
-			$IPT -I PREROUTING 1 -p tcp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_WAN_AC
+			$IPT -A SS_SPEC_PREROUTING -p tcp $TCP_PORT_ARGS -j SS_SPEC_WAN_AC
 		fi
 	else
 		for name in $Interface; do
 			local IFNAME=$(get_real_ifname "$name")
 			if [ -n "$IFNAME" ]; then
 				if [ -n "$MATCH_SET" ]; then
-					$IPT -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p tcp $EXT_ARGS $MATCH_SET -m comment --comment "$TAG" -j SS_SPEC_WAN_AC
+					$IPT -A SS_SPEC_PREROUTING ${IFNAME:+-i $IFNAME} -p tcp $TCP_PORT_ARGS $MATCH_SET -j SS_SPEC_WAN_AC
 				else
-					$IPT -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p tcp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_WAN_AC
+					$IPT -A SS_SPEC_PREROUTING ${IFNAME:+-i $IFNAME} -p tcp $TCP_PORT_ARGS -j SS_SPEC_WAN_AC
 				fi
 			fi
 		done
 	fi
+	$IPT -I PREROUTING 1 -m comment --comment "$TAG" -j SS_SPEC_PREROUTING
 
-	# Block UDP port 443 when TPROXY not Enable
+	# Block UDP port 443 (and Fake-IP UDP) when TPROXY is not enabled.
+	# REJECT is only valid in filter table (FORWARD/OUTPUT), never mangle PREROUTING.
 	if [ -z "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
-		# Add UDP 443 block rule
+		$ipt_filter -N SS_SPEC_UDP_FORWARD 2>/dev/null
+		$ipt_filter -F SS_SPEC_UDP_FORWARD
 		if [ -z "$Interface" ]; then
-			# Global rules
-			if [ -n "$MATCH_SET" ]; then
-				$ipt -I PREROUTING 1 -p udp $EXT_ARGS $MATCH_SET --dport 443 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable 
-			else
-				$ipt -I PREROUTING 1 -p udp $EXT_ARGS --dport 443 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable 
+			if [ "$ENABLE_FAKE_IP" = "1" ]; then
+				$ipt_filter -A SS_SPEC_UDP_FORWARD -p udp $MATCH_SET -d 198.18.0.0/16 -j REJECT --reject-with icmp-port-unreachable
 			fi
+			# 注意：这里不能用 $TCP_PORT_ARGS（-m multiport --dports 与 --dport 冲突），
+			# 与 ac_rule_nft 的 udp dport 443 reject 语义对齐
+			$ipt_filter -A SS_SPEC_UDP_FORWARD -p udp $MATCH_SET --dport 443 -j REJECT --reject-with icmp-port-unreachable
 		else
 			for name in $Interface; do
 				local IFNAME=$(get_real_ifname "$name")
 				if [ -n "$IFNAME" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$ipt -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p udp $EXT_ARGS $MATCH_SET --dport 443 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
-					else
-						$ipt -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p udp $EXT_ARGS --dport 443 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
+					if [ "$ENABLE_FAKE_IP" = "1" ]; then
+						$ipt_filter -A SS_SPEC_UDP_FORWARD ${IFNAME:+-i $IFNAME} -p udp $MATCH_SET -d 198.18.0.0/16 -j REJECT --reject-with icmp-port-unreachable
 					fi
+					$ipt_filter -A SS_SPEC_UDP_FORWARD ${IFNAME:+-i $IFNAME} -p udp $MATCH_SET --dport 443 -j REJECT --reject-with icmp-port-unreachable
 				fi
 			done
 		fi
-	fi
+		$ipt_filter -I FORWARD 1 -m comment --comment "$TAG" -j SS_SPEC_UDP_FORWARD
 
-	# 拦截 Fake-IP 流量 (198.18.0.0/16)，受 Interface 和 LAN_AC 控制
-	if [ "$ENABLE_FAKE_IP" = "1" ]; then
-		if [ -z "$Interface" ]; then
-			if [ -n "$MATCH_SET" ]; then
-				$IPT -I PREROUTING 1 -p tcp -d 198.18.0.0/16 $MATCH_SET -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-				# $IPT -I PREROUTING 2 -p udp -d 198.18.0.0/16 $MATCH_SET -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-			else
-				$IPT -I PREROUTING 1 -p tcp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-				# $IPT -I PREROUTING 2 -p udp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-			fi
-		else
-			for name in $Interface; do
-				local IFNAME=$(get_real_ifname "$name")
-				if [ -n "$IFNAME" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$IPT -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p tcp -d 198.18.0.0/16 $MATCH_SET -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-						# $IPT -I PREROUTING 2 ${IFNAME:+-i $IFNAME} -p udp -d 198.18.0.0/16 $MATCH_SET -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-					else
-						$IPT -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p tcp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-						# $IPT -I PREROUTING 2 ${IFNAME:+-i $IFNAME} -p udp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-					fi
-				fi
-			done
+		if [ "$ENABLE_FAKE_IP" = "1" ] && { [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; }; then
+			$ipt_filter -N SS_SPEC_UDP_FILTER_OUT 2>/dev/null
+			$ipt_filter -F SS_SPEC_UDP_FILTER_OUT
+			$ipt_filter -A SS_SPEC_UDP_FILTER_OUT -m mark --mark 255 -j RETURN
+			$ipt_filter -A SS_SPEC_UDP_FILTER_OUT -p udp -d 198.18.0.0/16 -j REJECT --reject-with icmp-port-unreachable
+			$ipt_filter -I OUTPUT 1 -m comment --comment "$TAG" -j SS_SPEC_UDP_FILTER_OUT
 		fi
 	fi
 
 	case "$OUTPUT" in
 	1)
-		# fake-ip first
+		$IPT -N SS_SPEC_OUTPUT 2>/dev/null
+		$IPT -F SS_SPEC_OUTPUT
+		$IPT -A SS_SPEC_OUTPUT -m mark --mark 255 -j RETURN
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$IPT -I OUTPUT 1 -m mark --mark 255 -j RETURN 2>/dev/null
-			$IPT -I OUTPUT 2 -p tcp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-			# $IPT -I OUTPUT 3 -p udp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-			$IPT -I OUTPUT 3 -p tcp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_WAN_AC
-		else
-			$IPT -I OUTPUT 1 -m mark --mark 255 -j RETURN 2>/dev/null
-			$IPT -I OUTPUT 2 -p tcp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_WAN_AC
+			$IPT -A SS_SPEC_OUTPUT -p tcp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
 		fi
+		$IPT -A SS_SPEC_OUTPUT -p tcp $TCP_PORT_ARGS -j SS_SPEC_WAN_AC
+		$IPT -I OUTPUT 1 -m comment --comment "$TAG" -j SS_SPEC_OUTPUT
 		;;
 	2)
+		ipset create ssr_gen_router hash:net -exist 2>/dev/null || return 1
+		ipset flush ssr_gen_router 2>/dev/null
 		ipset -! -R <<-EOF || return 1
-			create ssr_gen_router hash:net
 			$(gen_spec_iplist | sed -e "s/^/add ssr_gen_router /")
 		EOF
 		$IPT -N SS_SPEC_ROUTER 2>/dev/null
 		$IPT -F SS_SPEC_ROUTER 2>/dev/null
-		# $IPT -A SS_SPEC_ROUTER -m mark --mark 255 -j RETURN
+		$IPT -A SS_SPEC_ROUTER -m mark --mark 255 -j RETURN
 		$IPT -A SS_SPEC_ROUTER -m set --match-set ssr_gen_router dst -j RETURN
 		$IPT -A SS_SPEC_ROUTER -j SS_SPEC_WAN_FW
-		# fake-ip first
+
+		$IPT -N SS_SPEC_OUTPUT 2>/dev/null
+		$IPT -F SS_SPEC_OUTPUT
+		$IPT -A SS_SPEC_OUTPUT -m mark --mark 255 -j RETURN
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$IPT -I OUTPUT 1 -m mark --mark 255 -j RETURN 2>/dev/null
-			$IPT -I OUTPUT 2 -p tcp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-			# $IPT -I OUTPUT 3 -p udp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
-			$IPT -I OUTPUT 3 -p tcp -m comment --comment "$TAG" -j SS_SPEC_ROUTER
-		else
-			$IPT -I OUTPUT 1 -m mark --mark 255 -j RETURN 2>/dev/null
-			$IPT -I OUTPUT 2 -p tcp -m comment --comment "$TAG" -j SS_SPEC_ROUTER
+			$IPT -A SS_SPEC_OUTPUT -p tcp -d 198.18.0.0/16 -j REDIRECT --to-ports "$local_port" -m comment --comment "$TAG"
 		fi
+		$IPT -A SS_SPEC_OUTPUT -p tcp -j SS_SPEC_ROUTER
+		$IPT -I OUTPUT 1 -m comment --comment "$TAG" -j SS_SPEC_OUTPUT
 		;;
 	esac
 	return $?
@@ -1105,35 +1223,56 @@ tp_rule_nft() {
 		# Do not apply this port restriction to the entry jumps:
 		# UDP/80,443 and Fake-IP must be checked independently.
 		if [ -n "$PROXY_PORTS" ]; then
-			PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //')
+			PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //; s/:/-/g')
 			if [ -n "$PORTS_ARGS" ]; then
-				UDP_EXT_ARGS="udp dport { $PORTS_ARGS }"
+				UDP_PORT_ARGS="udp dport { $PORTS_ARGS }"
+			else
+				UDP_PORT_ARGS=""
 			fi
 		else
-			UDP_EXT_ARGS=""
+			UDP_PORT_ARGS=""
 		fi
 
 		# Create the filter table.
 		if ! $NFT list table ip ss_spec_filter >/dev/null 2>&1; then
-			$NFT add table ip ss_spec_filter 2>/dev/null
+			nft_apply add table ip ss_spec_filter || return 1
 		fi
 
 		# Create or flush the china and whitelist sets.
 		for setname in china whitelist; do
 			if ! $NFT list set ip ss_spec_filter "$setname" >/dev/null 2>&1; then
-				$NFT add set ip ss_spec_filter "$setname" '{ type ipv4_addr; flags interval; auto-merge; }' 2>/dev/null
+				nft_apply add set ip ss_spec_filter "$setname" '{ type ipv4_addr; flags interval; auto-merge; }' || return 1
 			else
-				$NFT flush set ip ss_spec_filter "$setname" 2>/dev/null
+				nft_apply flush set ip ss_spec_filter "$setname" || return 1
 			fi
 		done
 
-		# Import China IPv4 networks (only if there is real content).
+		# Import China IPv4 networks using the same line normalization as
+		# chinaipset.sh (strip inline comments, trim whitespace, drop blanks).
+		# Keep this table-specific batch because this branch targets
+		# ip ss_spec_filter rather than inet ss_spec / ip ss_spec_mangle.
 		if [ -f "$IGNORE_LIST" ]; then
-			{
-				echo "add element ip ss_spec_filter china {"
-				grep -vE '^\s*#|^\s*$' "$IGNORE_LIST" | sed 's/^/  /;s/$/,/'
-				echo "}"
-			} | $NFT -f - 2>/dev/null
+			local china_elems
+			china_elems=$(
+				sed -e 's/#.*//' \
+				    -e 's/^[[:space:]]*//' \
+				    -e 's/[[:space:]]*$//' \
+				    -e '/^$/d' \
+				    -e 's/$/,/' "$IGNORE_LIST"
+			) || {
+				loger 3 "Failed to normalize China IPv4 list: $IGNORE_LIST"
+				return 1
+			}
+			if [ -n "$china_elems" ]; then
+				{
+					echo "add element ip ss_spec_filter china {"
+					printf '%s\n' "$china_elems"
+					echo "}"
+				} | nft_apply -f - || {
+					loger 3 "Failed to import China IPv4 list into ip ss_spec_filter"
+					return 1
+				}
+			fi
 		fi
 
 		# Import xhttp IPs into whitelist.
@@ -1141,34 +1280,38 @@ tp_rule_nft() {
 			local xhttp_ips
 			xhttp_ips=$(
 				tr -d '\r' < "$xhttp_ip" |
-					grep -vE '^\s*#|^\s*$' |
+					grep -vE '^[[:space:]]*#|^[[:space:]]*$' |
 					grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' |
 					tr '\n' ',' |
 					sed 's/,$//'
 			)
-			[ -n "$xhttp_ips" ] && $NFT add element ip ss_spec_filter whitelist "{ $xhttp_ips }" 2>/dev/null
+			if [ -n "$xhttp_ips" ]; then nft_apply add element ip ss_spec_filter whitelist "{ $xhttp_ips }" || return 1; fi
 		fi
 
 		# Add WAN bypass addresses.
 		for ip in $WAN_BP_IP; do
-			[ -n "$ip" ] && $NFT add element ip ss_spec_filter whitelist "{ $ip }" 2>/dev/null
+			case "$ip" in ''|*:*) continue ;; esac
+			nft_apply add element ip ss_spec_filter whitelist "{ $ip }" || return 1
 		done
 
 		# Preserve the original upstream-server whitelist behavior.
-		if [ -n "$SERVER" ] && [ "$server" != "$SERVER" ]; then
-			$NFT add element ip ss_spec_filter whitelist "{ $SERVER }" 2>/dev/null
-		fi
+		case "$SERVER" in
+		*.*.*.*)
+			if [ "$server" != "$SERVER" ]; then nft_apply add element ip ss_spec_filter whitelist "{ $SERVER }" || return 1; fi
+			;;
+		esac
 
 		# Prepare LAN access-control matching (include semantics, same as ac_rule_nft).
 		if [ -n "$LAN_AC_IP" ]; then
 			if ! $NFT list set ip ss_spec_filter ss_spec_lan_ac >/dev/null 2>&1; then
-				$NFT add set ip ss_spec_filter ss_spec_lan_ac '{ type ipv4_addr; flags interval; auto-merge; }' 2>/dev/null
+				nft_apply add set ip ss_spec_filter ss_spec_lan_ac '{ type ipv4_addr; flags interval; auto-merge; }' || return 1
 			else
-				$NFT flush set ip ss_spec_filter ss_spec_lan_ac 2>/dev/null
+				nft_apply flush set ip ss_spec_filter ss_spec_lan_ac || return 1
 			fi
 
 			for ip in ${LAN_AC_IP#?}; do
-				$NFT add element ip ss_spec_filter ss_spec_lan_ac "{ $ip }" 2>/dev/null
+				case "$ip" in ''|*:*) continue ;; esac
+				nft_apply add element ip ss_spec_filter ss_spec_lan_ac "{ $ip }" || return 1
 			done
 
 			case "${LAN_AC_IP%${LAN_AC_IP#?}}" in
@@ -1191,94 +1334,105 @@ tp_rule_nft() {
 		# Only UDP/80,443 are rejected by port; other UDP ports RETURN.
 		# ============================================================
 		if ! $NFT list chain ip ss_spec_filter udp_block >/dev/null 2>&1; then
-			$NFT add chain ip ss_spec_filter udp_block 2>/dev/null
+			nft_apply add chain ip ss_spec_filter udp_block || return 1
 		else
-			$NFT flush chain ip ss_spec_filter udp_block 2>/dev/null
+			nft_apply flush chain ip ss_spec_filter udp_block || return 1
 		fi
 
 		# 1. Proxy core's own traffic must bypass the rules.
-		$NFT add rule ip ss_spec_filter udp_block meta mark 255 counter return comment "\"$TAG\"" 2>/dev/null
+		nft_apply add rule ip ss_spec_filter udp_block meta mark 255 counter return comment "\"$TAG\"" || return 1
 
 		# 2. Preserve the upstream server's UDP traffic.
-		if [ -n "$server" ]; then
-			$NFT add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr "$server" counter return comment "\"$TAG\"" 2>/dev/null
-		fi
+		case "$server" in
+		*.*.*.*)
+			nft_apply add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr "$server" counter return comment "\"$TAG\"" || return 1
+			;;
+		esac
 
 		# 3. Reject Fake-IP before china / whitelist exemptions.
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$NFT add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr 198.18.0.0/16 counter reject with icmp type port-unreachable comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr 198.18.0.0/16 counter reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
 		fi
 
 		# 4. China / whitelist destinations bypass UDP/80,443 rejection.
-		$NFT add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr @china counter return comment "\"$TAG\"" 2>/dev/null
-		$NFT add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr @whitelist counter return comment "\"$TAG\"" 2>/dev/null
+		nft_apply add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr @china counter return comment "\"$TAG\"" || return 1
+		nft_apply add rule ip ss_spec_filter udp_block meta l4proto udp ip daddr @whitelist counter return comment "\"$TAG\"" || return 1
 
 		# 5. Reject UDP/80 and UDP/443 regardless of PROXY_PORTS.
-		$NFT add rule ip ss_spec_filter udp_block meta l4proto udp udp dport 80 counter reject with icmp type port-unreachable comment "\"$TAG\"" 2>/dev/null
-		$NFT add rule ip ss_spec_filter udp_block meta l4proto udp udp dport 443 counter reject with icmp type port-unreachable comment "\"$TAG\"" 2>/dev/null
+		nft_apply add rule ip ss_spec_filter udp_block meta l4proto udp udp dport 80 counter reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
+		nft_apply add rule ip ss_spec_filter udp_block meta l4proto udp udp dport 443 counter reject with icmp type port-unreachable comment "\"$TAG\"" || return 1
 
 		# 6. Preserve legacy PROXY_PORTS matching and its counters.
 		# This is not a port restriction for the entry jumps.
-		if [ -n "$UDP_EXT_ARGS" ]; then
-			$NFT add rule ip ss_spec_filter udp_block meta l4proto udp $UDP_EXT_ARGS counter return comment "\"$TAG\"" 2>/dev/null
+		if [ -n "$UDP_PORT_ARGS" ]; then
+			nft_apply add rule ip ss_spec_filter udp_block meta l4proto udp $UDP_PORT_ARGS counter return comment "\"$TAG\"" || return 1
 		fi
 
 		# 7. All remaining UDP ports retain the RETURN behavior.
-		$NFT add rule ip ss_spec_filter udp_block counter return comment "\"$TAG\"" 2>/dev/null
+		nft_apply add rule ip ss_spec_filter udp_block counter return comment "\"$TAG\"" || return 1
 
 		# ============================================================
 		# FORWARD hook.
-		# Entry jump is restricted by PROXY_PORTS (UDP_EXT_ARGS).
+		# Entry jump is restricted by PROXY_PORTS (UDP_PORT_ARGS).
 		# Fake-IP gets a separate entry, not restricted by PROXY_PORTS.
 		# Interface / LAN_AC_IP scope remains on the entry rules.
 		# ============================================================
 		if ! $NFT list chain ip ss_spec_filter forward >/dev/null 2>&1; then
-			$NFT add chain ip ss_spec_filter forward '{ type filter hook forward priority filter; policy accept; }' 2>/dev/null
+			nft_apply add chain ip ss_spec_filter forward '{ type filter hook forward priority filter; policy accept; }' || return 1
 		else
-			$NFT flush chain ip ss_spec_filter forward 2>/dev/null
+			nft_apply flush chain ip ss_spec_filter forward || return 1
 		fi
 
 		if [ -z "$Interface" ]; then
-			# main entry (with PROXY_PORTS restriction)
-			if [ -n "$UDP_EXT_ARGS" ]; then
+			# main entry (with PROXY_PORTS restriction when set, or all UDP when empty)
+			if [ -n "$UDP_PORT_ARGS" ]; then
 				if [ -n "$MATCH_SET" ]; then
-					$NFT add rule ip ss_spec_filter forward meta l4proto udp $UDP_EXT_ARGS $MATCH_SET counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule ip ss_spec_filter forward meta l4proto udp $UDP_PORT_ARGS $MATCH_SET counter jump udp_block comment "\"$TAG\"" || return 1
 				else
-					$NFT add rule ip ss_spec_filter forward meta l4proto udp $UDP_EXT_ARGS counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule ip ss_spec_filter forward meta l4proto udp $UDP_PORT_ARGS counter jump udp_block comment "\"$TAG\"" || return 1
+				fi
+			else
+				if [ -n "$MATCH_SET" ]; then
+					nft_apply add rule ip ss_spec_filter forward meta l4proto udp $MATCH_SET counter jump udp_block comment "\"$TAG\"" || return 1
+				else
+					nft_apply add rule ip ss_spec_filter forward meta l4proto udp counter jump udp_block comment "\"$TAG\"" || return 1
 				fi
 			fi
 
 			# Fake-IP entry (NOT restricted by PROXY_PORTS)
 			if [ "$ENABLE_FAKE_IP" = "1" ]; then
 				if [ -n "$MATCH_SET" ]; then
-					$NFT add rule ip ss_spec_filter forward meta l4proto udp $MATCH_SET ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule ip ss_spec_filter forward meta l4proto udp $MATCH_SET ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" || return 1
 				else
-					$NFT add rule ip ss_spec_filter forward meta l4proto udp ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule ip ss_spec_filter forward meta l4proto udp ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" || return 1
 				fi
 			fi
 		else
 			for name in $Interface; do
-				local IFNAME
-				IFNAME=$(uci -P /var/state get network."$name".ifname 2>/dev/null)
-				[ -z "$IFNAME" ] && \
-					IFNAME=$(uci -P /var/state get network."$name".device 2>/dev/null)
+				local IFNAME=$(get_real_ifname "$name")
 				[ -n "$IFNAME" ] || continue
 
-				# main entry (with PROXY_PORTS restriction)
-				if [ -n "$UDP_EXT_ARGS" ]; then
+				# main entry (with PROXY_PORTS restriction when set, or all UDP when empty)
+				if [ -n "$UDP_PORT_ARGS" ]; then
 					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" $UDP_EXT_ARGS $MATCH_SET counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" $UDP_PORT_ARGS $MATCH_SET counter jump udp_block comment "\"$TAG\"" || return 1
 					else
-						$NFT add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" $UDP_EXT_ARGS counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" $UDP_PORT_ARGS counter jump udp_block comment "\"$TAG\"" || return 1
+					fi
+				else
+					if [ -n "$MATCH_SET" ]; then
+						nft_apply add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" $MATCH_SET counter jump udp_block comment "\"$TAG\"" || return 1
+					else
+						nft_apply add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" counter jump udp_block comment "\"$TAG\"" || return 1
 					fi
 				fi
 
 				# Fake-IP entry (NOT restricted by PROXY_PORTS)
 				if [ "$ENABLE_FAKE_IP" = "1" ]; then
 					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" $MATCH_SET ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" $MATCH_SET ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" || return 1
 					else
-						$NFT add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule ip ss_spec_filter forward meta l4proto udp iifname "$IFNAME" ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" || return 1
 					fi
 				fi
 			done
@@ -1286,39 +1440,28 @@ tp_rule_nft() {
 
 		# ============================================================
 		# OUTPUT hook.
-		# Entry jump is restricted by PROXY_PORTS (UDP_EXT_ARGS).
+		# Router-originated packets must NOT be gated by LAN_AC_IP ($MATCH_SET).
+		# Entry jump is restricted by PROXY_PORTS (UDP_PORT_ARGS).
 		# Fake-IP gets a separate entry, not restricted by PROXY_PORTS.
 		# ============================================================
 		case "$OUTPUT" in
 			1 | 2)
 				if ! $NFT list chain ip ss_spec_filter output >/dev/null 2>&1; then
-					$NFT add chain ip ss_spec_filter output '{ type filter hook output priority filter; policy accept; }' 2>/dev/null
+					nft_apply add chain ip ss_spec_filter output '{ type filter hook output priority filter; policy accept; }' || return 1
 				else
-					$NFT flush chain ip ss_spec_filter output 2>/dev/null
+					nft_apply flush chain ip ss_spec_filter output || return 1
 				fi
 
 				# main entry (with PROXY_PORTS restriction)
-				if [ -n "$UDP_EXT_ARGS" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule ip ss_spec_filter output meta l4proto udp $UDP_EXT_ARGS $MATCH_SET counter jump udp_block comment "\"$TAG\"" 2>/dev/null
-					else
-						$NFT add rule ip ss_spec_filter output meta l4proto udp $UDP_EXT_ARGS counter jump udp_block comment "\"$TAG\"" 2>/dev/null
-					fi
+				if [ -n "$UDP_PORT_ARGS" ]; then
+					nft_apply add rule ip ss_spec_filter output meta l4proto udp $UDP_PORT_ARGS counter jump udp_block comment "\"$TAG\"" || return 1
 				else
-					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule ip ss_spec_filter output meta l4proto udp $MATCH_SET counter jump udp_block comment "\"$TAG\"" 2>/dev/null
-					else
-						$NFT add rule ip ss_spec_filter output meta l4proto udp counter jump udp_block comment "\"$TAG\"" 2>/dev/null
-					fi
+					nft_apply add rule ip ss_spec_filter output meta l4proto udp counter jump udp_block comment "\"$TAG\"" || return 1
 				fi
 
 				# Fake-IP entry (NOT restricted by PROXY_PORTS)
 				if [ "$ENABLE_FAKE_IP" = "1" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule ip ss_spec_filter output meta l4proto udp $MATCH_SET ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" 2>/dev/null
-					else
-						$NFT add rule ip ss_spec_filter output meta l4proto udp ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" 2>/dev/null
-					fi
+					nft_apply add rule ip ss_spec_filter output meta l4proto udp ip daddr 198.18.0.0/16 counter jump udp_block comment "\"$TAG\"" || return 1
 				fi
 				;;
 		esac
@@ -1327,40 +1470,42 @@ tp_rule_nft() {
 	fi
 
 	# set up routing table for tproxy
-	if ! ip rule show | grep -Eq "fwmark ${FWMARK}.*lookup 999"; then
-		ip rule add fwmark ${FWMARK} table 999 priority 999 2>/dev/null
-	fi
-
-	if ! ip route show table 999 | grep -Eq "^local.*dev lo"; then
-		ip route add local 0.0.0.0/0 dev lo table 999 2>/dev/null
-	fi
+	ipv4_policy_apply || {
+		loger 3 "Failed to install IPv4 TPROXY policy routing"
+		return 1
+	}
 
 	# create mangle table and tproxy chain
 	if ! $NFT list table ip ss_spec_mangle >/dev/null 2>&1; then
-		$NFT add table ip ss_spec_mangle 2>/dev/null
+		nft_apply add table ip ss_spec_mangle || return 1
 	fi
 
 	local MATCH_SET=""
-	local EXT_ARGS=""
+	local UDP_PORT_ARGS=""
 
 	if [ -n "$PROXY_PORTS" ]; then
-		local PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //')
-		[ -n "$PORTS_ARGS" ] && EXT_ARGS="udp dport { $PORTS_ARGS }"
+		PORTS_ARGS=$(echo "$PROXY_PORTS" | sed 's/-m multiport --dports //; s/:/-/g')
+		if [ -n "$PORTS_ARGS" ]; then
+			UDP_PORT_ARGS="udp dport { $PORTS_ARGS }"
+		else
+			UDP_PORT_ARGS=""
+		fi
 	fi
 
 	if [ -n "$LAN_AC_IP" ]; then
 		# Create LAN access control set if needed
-		local mode="${LAN_AC_IP:0:1}"
-		local ips="${LAN_AC_IP:1}"
+		local mode="${LAN_AC_IP%${LAN_AC_IP#?}}"
+		local ips="${LAN_AC_IP#?}"
 
 		if ! $NFT list set ip ss_spec_mangle ss_spec_lan_ac >/dev/null 2>&1; then
-			$NFT add set ip ss_spec_mangle ss_spec_lan_ac '{ type ipv4_addr; flags interval; auto-merge; }' 2>/dev/null
+			nft_apply add set ip ss_spec_mangle ss_spec_lan_ac '{ type ipv4_addr; flags interval; auto-merge; }' || return 1
 		else
-			$NFT flush set ip ss_spec_mangle ss_spec_lan_ac 2>/dev/null
+			nft_apply flush set ip ss_spec_mangle ss_spec_lan_ac || return 1
 		fi
 
 		for ip in $ips; do
-			[ -n "$ip" ] && $NFT add element ip ss_spec_mangle ss_spec_lan_ac "{ $ip }" 2>/dev/null
+			case "$ip" in ''|*:*) continue ;; esac
+			nft_apply add element ip ss_spec_mangle ss_spec_lan_ac "{ $ip }" || return 1
 		done
 
 		case "$mode" in
@@ -1380,176 +1525,211 @@ tp_rule_nft() {
 	# Create necessary collections
 	for setname in china gmlan fplan bplan whitelist blacklist; do
 		if ! $NFT list set ip ss_spec_mangle "$setname" >/dev/null 2>&1; then
-			$NFT add set ip ss_spec_mangle "$setname" '{ type ipv4_addr; flags interval; auto-merge; }'
+			nft_apply add set ip ss_spec_mangle "$setname" '{ type ipv4_addr; flags interval; auto-merge; }' || return 1
 		else
-			$NFT flush set ip ss_spec_mangle "$setname" 2>/dev/null
+			nft_apply flush set ip ss_spec_mangle "$setname" || return 1
 		fi
 	done
 
 	# Bulk import china ip list safely (avoid huge single element limitation)
 	if [ -f "$IGNORE_LIST" ]; then
-		SKIP_INET=2 /usr/share/shadowsocksr/chinaipset.sh "$IGNORE_LIST"
+		SKIP_INET=2 /usr/share/shadowsocksr/chinaipset.sh "$IGNORE_LIST" || {
+			loger 3 "Failed to import china IP list into nftables"
+			return 1
+		}
 	fi
+
+	# Bulk import xhttp ip list into nft whitelist (server + shunt)
+	if [ -s "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
+		local xhttp_mangle_ips
+		xhttp_mangle_ips=$(
+			tr -d '\r' < "$xhttp_ip" |
+				grep -vE '^[[:space:]]*#|^[[:space:]]*$' |
+				grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' |
+				tr '\n' ',' |
+				sed 's/,$//'
+		)
+		if [ -n "$xhttp_mangle_ips" ]; then nft_apply add element ip ss_spec_mangle whitelist "{ $xhttp_mangle_ips }" || return 1; fi
+	fi
+
+	# Populate access control sets in ip ss_spec_mangle
+	for ip in $LAN_GM_IP; do
+		case "$ip" in ''|*:*) continue ;; esac
+		nft_apply add element ip ss_spec_mangle gmlan "{ $ip }" || return 1
+	done
+	for ip in $LAN_FP_IP; do
+		case "$ip" in ''|*:*) continue ;; esac
+		nft_apply add element ip ss_spec_mangle fplan "{ $ip }" || return 1
+	done
+	for ip in $LAN_BP_IP; do
+		case "$ip" in ''|*:*) continue ;; esac
+		nft_apply add element ip ss_spec_mangle bplan "{ $ip }" || return 1
+	done
+	for ip in $WAN_BP_IP; do
+		case "$ip" in ''|*:*) continue ;; esac
+		nft_apply add element ip ss_spec_mangle whitelist "{ $ip }" || return 1
+	done
+	for ip in $WAN_FW_IP; do
+		case "$ip" in ''|*:*) continue ;; esac
+		nft_apply add element ip ss_spec_mangle blacklist "{ $ip }" || return 1
+	done
 
 	# use priority mangle for compatibility with other rules
 	if ! $NFT list chain ip ss_spec_mangle ss_spec_tproxy >/dev/null 2>&1; then
-		$NFT add chain ip ss_spec_mangle ss_spec_tproxy 2>/dev/null
+		nft_apply add chain ip ss_spec_mangle ss_spec_tproxy || return 1
 	else
-		$NFT flush chain ip ss_spec_mangle ss_spec_tproxy 2>/dev/null
+		nft_apply flush chain ip ss_spec_mangle ss_spec_tproxy || return 1
 	fi
+
+	nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta mark 255 return || return 1
 
 	# Exclude special local addresses
 	if $NFT list chain ip ss_spec_mangle ss_spec_tproxy >/dev/null 2>&1; then
 		for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
-			$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr $net return 2>/dev/null
+			nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr $net return || return 1
 		done
 	fi
 
-	# Temporarily comment IPV6 for future enablement
-	#if $NFT list chain ip ss_spec_mangle ss_spec_tproxy >/dev/null 2>&1; then
-	#	for net in ::1/128 fe80::/10 fc00::/7 ff00::/8 fe80::/10 ::/128 ::ffff:0:0/96; do
-	#		$NFT add rule ip ss_spec_mangle ss_spec_tproxy ip6 daddr $net return 2>/dev/null
-	#	done
-	#fi
-
 	# basic return rules in tproxy chain
-	$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp dport 53 return 2>/dev/null
+	nft_apply add rule ip ss_spec_mangle ss_spec_tproxy udp dport 53 return || return 1
 
 	# avoid redirecting to udp server address
-	# if [ -n "$server" ]; then
-	# 	$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp dport != 53 ip daddr "$server" return 2>/dev/null
-	# fi
+	case "$server" in
+	*.*.*.*)
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy udp dport != 53 ip daddr "$server" return || return 1
+		;;
+	esac
 
 	# if server != SERVER add SERVER to whitelist set (so tproxy won't touch it)
-	if [ -n "$server" ]; then
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr "$server" return 2>/dev/null
-	fi
-	if [ -n "$SERVER" ] && [ "$server" != "$SERVER" ]; then
-		$NFT add element ip ss_spec_mangle whitelist "{ $SERVER }" 2>/dev/null
-	fi
+	case "$SERVER" in
+	*.*.*.*)
+		if [ "$server" != "$SERVER" ]; then nft_apply add element ip ss_spec_mangle whitelist "{ $SERVER }" || return 1; fi
+		;;
+	esac
 
 	# access control and tproxy rules
-	# whitelist dst TPROXY
-	for ip in $WAN_BP_IP; do
-		[ -n "$ip" ] && $NFT add element ip ss_spec_mangle whitelist "{ $ip }" 2>/dev/null
-	done
-	# Bulk import xhttp ip list into nft whitelist (server + shunt)
-	local xhttp_file="${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}"
-	if [ -s "$xhttp_file" ]; then
-		local xhttp_content=$(tr '\n' ',' < "$xhttp_file" | sed 's/,$//')
-		[ -n "$xhttp_content" ] && $NFT add element ip ss_spec_mangle whitelist "{ $xhttp_content }" 2>/dev/null
-	fi
-	$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @whitelist return 2>/dev/null
-	# bplan dst TPROXY
-	$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip saddr @bplan return 2>/dev/null
+	nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $UDP_PORT_ARGS ip daddr @blacklist counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
+	nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @whitelist return || return 1
+	nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip saddr @bplan return || return 1
 
 	# 对 Fake-IP 进行 TPROXY 重定向 (受 LAN 访问控制限制)
 	if [ "$ENABLE_FAKE_IP" = "1" ]; then
 		if [ -n "$MATCH_SET" ]; then
-			$NFT add rule ip ss_spec_mangle ss_spec_tproxy ip daddr 198.18.0.0/16 meta l4proto udp $MATCH_SET counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+			nft_apply add rule ip ss_spec_mangle ss_spec_tproxy ip daddr 198.18.0.0/16 meta l4proto udp $MATCH_SET counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		else
-			$NFT add rule ip ss_spec_mangle ss_spec_tproxy ip daddr 198.18.0.0/16 meta l4proto udp counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+			nft_apply add rule ip ss_spec_mangle ss_spec_tproxy ip daddr 198.18.0.0/16 meta l4proto udp counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		fi
 	fi
 
 	# fplan dst TPROXY
-	$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $EXT_ARGS ip saddr @fplan counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
-	
-	# blacklist dst TPROXY
-	for ip in $WAN_FW_IP; do
-		[ -n "$ip" ] && $NFT add element ip ss_spec_mangle blacklist "{ $ip }" 2>/dev/null
-	done
-	$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @blacklist counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+	nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $UDP_PORT_ARGS ip saddr @fplan counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 
 	# Handle different run modes for nftables
 	case "$RUNMODE" in
 	router)
 		if ! $NFT list set ip ss_spec_mangle ss_spec_wan_ac >/dev/null 2>&1; then
-			$NFT add set ip ss_spec_mangle ss_spec_wan_ac '{ type ipv4_addr; flags interval; auto-merge; }'
+			nft_apply add set ip ss_spec_mangle ss_spec_wan_ac '{ type ipv4_addr; flags interval; auto-merge; }' || return 1
 		else
-			$NFT flush set ip ss_spec_mangle ss_spec_wan_ac 2>/dev/null
+			nft_apply flush set ip ss_spec_mangle ss_spec_wan_ac || return 1
 		fi
 		# Add special IP ranges to WAN AC set
 		for ip in $(gen_spec_iplist); do
-			[ -n "$ip" ] && $NFT add element ip ss_spec_mangle ss_spec_wan_ac "{ $ip }" 2>/dev/null
+			if [ -n "$ip" ]; then nft_apply add element ip ss_spec_mangle ss_spec_wan_ac "{ $ip }" || return 1; fi
 		done
 
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @ss_spec_wan_ac return 2>/dev/null
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @china return 2>/dev/null
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip saddr @gmlan ip daddr != @china counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @ss_spec_wan_ac return || return 1
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @china return || return 1
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip saddr @gmlan ip daddr != @china counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		
 		# 80 端口规则：非国内 IP 的 80 端口，走 TPROXY
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 80 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 80 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		# 443 端口规则：非国内 IP 的 443 端口，走 TPROXY
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 443 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 443 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $EXT_ARGS ip daddr != @ss_spec_wan_ac counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $UDP_PORT_ARGS ip daddr != @ss_spec_wan_ac counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		;;
 	gfw)
 		if ! $NFT list set ip ss_spec_mangle gfwlist >/dev/null 2>&1; then
-			$NFT add set ip ss_spec_mangle gfwlist '{ type ipv4_addr; flags interval; auto-merge; }' 2>/dev/null
+			nft_apply add set ip ss_spec_mangle gfwlist '{ type ipv4_addr; }' || return 1
 		fi
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @china return 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip daddr @china return || return 1
 
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $EXT_ARGS ip daddr @gfwlist counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip saddr @gmlan ip daddr != @china counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $UDP_PORT_ARGS ip daddr @gfwlist counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp ip saddr @gmlan ip daddr != @china counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 
 		# 80 端口规则：非国内 IP 的 80 端口，走 TPROXY
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 80 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 80 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		# 443 端口规则：非国内 IP 的 443 端口，走 TPROXY
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 443 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp udp dport 443 counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		;;
 	all)
-		$NFT add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $EXT_ARGS counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} 2>/dev/null
+		nft_apply add rule ip ss_spec_mangle ss_spec_tproxy meta l4proto udp $UDP_PORT_ARGS counter tproxy ip to :"$LOCAL_PORT" meta mark set ${FWMARK} accept || return 1
 		;;
 	esac
 
 	# ============================================================
-	# 路由器自身 OUTPUT 链
-	# ------------------------------------------------------------
-	# - 仅在 TPROXY 启用时添加
-	# - 排除核心自己的出站（mark 255）
-	# - 排除上游/旁路目标（whitelist、$SERVER、china）
-	# - 只对"国外 UDP 443"打 mark
+	# 路由器自身 OUTPUT 链（支持 OUTPUT=1 与 OUTPUT=2）
 	# ============================================================
-	if [ "$OUTPUT" = "1" ] && [ -n "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
+	if { [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; } && [ -n "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
 		if ! $NFT list chain ip ss_spec_mangle output >/dev/null 2>&1; then
-			$NFT add chain ip ss_spec_mangle output '{ type route hook output priority mangle; policy accept; }' 2>/dev/null
+			nft_apply add chain ip ss_spec_mangle output '{ type route hook output priority mangle; policy accept; }' || return 1
 		else
-			$NFT flush chain ip ss_spec_mangle output 2>/dev/null
+			nft_apply flush chain ip ss_spec_mangle output || return 1
 		fi
+
+		# DNS 与代理内核自身流量 (mark 255) 优先放行
+		nft_apply add rule ip ss_spec_mangle output meta l4proto udp udp dport 53 counter return comment "\"$TAG\"" || return 1
+		nft_apply add rule ip ss_spec_mangle output meta mark 255 counter return comment "\"$TAG\"" || return 1
 
 		# 内网/回环/私有/组播/保留网段优先直连
 		for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
 			172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
-			$NFT add rule ip ss_spec_mangle output meta l4proto udp ip daddr $net counter return comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule ip ss_spec_mangle output meta l4proto udp ip daddr $net counter return comment "\"$TAG\"" || return 1
 		done
 
 		# 上游服务器与白名单直连
-		[ -n "$SERVER" ] && $NFT add rule ip ss_spec_mangle output meta l4proto udp udp dport != 53 ip daddr "$SERVER" counter return comment "\"$TAG\"" 2>/dev/null
-		$NFT add rule ip ss_spec_mangle output meta l4proto udp ip daddr @whitelist counter return comment "\"$TAG\"" 2>/dev/null
+		case "$server" in
+		*.*.*.*)
+			nft_apply add rule ip ss_spec_mangle output meta l4proto udp udp dport != 53 ip daddr "$server" counter return comment "\"$TAG\"" || return 1
+			;;
+		esac
+		case "$SERVER" in
+		*.*.*.*)
+			if [ "$server" != "$SERVER" ]; then nft_apply add rule ip ss_spec_mangle output meta l4proto udp udp dport != 53 ip daddr "$SERVER" counter return comment "\"$TAG\"" || return 1; fi
+			;;
+		esac
+		nft_apply add rule ip ss_spec_mangle output meta l4proto udp ip daddr @whitelist counter return comment "\"$TAG\"" || return 1
 
-		# 国内 IP 放行直连
-		$NFT add rule ip ss_spec_mangle output meta l4proto udp ip daddr @china counter return comment "\"$TAG\"" 2>/dev/null
-
-		# 放行代理内核程序自身发出的数据包 (mark 255)
-		$NFT add rule ip ss_spec_mangle output meta l4proto udp meta mark 255 counter return comment "\"$TAG\"" 2>/dev/null
-
-		# Fake-IP
+		# Fake-IP 优先打 mark 并 return（不经过 china 判断）
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$NFT add rule ip ss_spec_mangle output meta l4proto udp ip daddr 198.18.0.0/16 counter meta mark set ${FWMARK} comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule ip ss_spec_mangle output meta l4proto udp ip daddr 198.18.0.0/16 counter meta mark set ${FWMARK} return comment "\"$TAG\"" || return 1
 		fi
 
-		# 非 china UDP 80/443 DROP
-		$NFT add rule ip ss_spec_mangle output meta l4proto udp udp dport 80 counter meta mark set ${FWMARK} comment "\"$TAG\"" 2>/dev/null
-		$NFT add rule ip ss_spec_mangle output meta l4proto udp udp dport 443 counter meta mark set ${FWMARK} comment "\"$TAG\"" 2>/dev/null
+		# OUTPUT=1 放行国内 IP；OUTPUT=2 全局代理
+		if [ "$OUTPUT" = "1" ]; then
+			nft_apply add rule ip ss_spec_mangle output meta l4proto udp ip daddr @china counter return comment "\"$TAG\"" || return 1
+		fi
+
+		# 对目标 UDP 80/443（以及 OUTPUT=2 全局端口）打 mark
+		nft_apply add rule ip ss_spec_mangle output meta l4proto udp udp dport 80 counter meta mark set ${FWMARK} comment "\"$TAG\"" || return 1
+		nft_apply add rule ip ss_spec_mangle output meta l4proto udp udp dport 443 counter meta mark set ${FWMARK} comment "\"$TAG\"" || return 1
+		if [ "$OUTPUT" = "2" ]; then
+			nft_apply add rule ip ss_spec_mangle output meta l4proto udp $UDP_PORT_ARGS counter meta mark set ${FWMARK} comment "\"$TAG\"" || return 1
+		fi
 	fi
 
 	# finally, ensure prerouting hook entry to jump to tproxy chain
 	if ! $NFT list chain ip ss_spec_mangle prerouting >/dev/null 2>&1; then
-		$NFT add chain ip ss_spec_mangle prerouting '{ type filter hook prerouting priority mangle; policy accept; }'
+		nft_apply add chain ip ss_spec_mangle prerouting '{ type filter hook prerouting priority mangle; policy accept; }' || return 1
 	else
-		$NFT flush chain ip ss_spec_mangle prerouting 2>/dev/null
+		nft_apply flush chain ip ss_spec_mangle prerouting || return 1
+	fi
+
+	# Router OUTPUT marked UDP packets re-entering via loopback (table 999).
+	# Must precede Interface and LAN_AC_IP ($MATCH_SET) rules so router OUTPUT
+	# UDP is never blackholed under Interface binding or LAN whitelist mode.
+	if [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; then
+		nft_apply add rule ip ss_spec_mangle prerouting meta iifname "lo" meta l4proto udp meta mark ${FWMARK} counter tproxy ip to :"$LOCAL_PORT" accept comment "\"$TAG\"" || return 1
 	fi
 
 	# add prerouting jump (idempotent)
@@ -1557,33 +1737,32 @@ tp_rule_nft() {
 		# Global rules
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
 			if [ -n "$MATCH_SET" ]; then
-				$NFT add rule ip ss_spec_mangle prerouting ip daddr 198.18.0.0/16 meta l4proto udp $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+				nft_apply add rule ip ss_spec_mangle prerouting ip daddr 198.18.0.0/16 meta l4proto udp $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 			else
-				$NFT add rule ip ss_spec_mangle prerouting ip daddr 198.18.0.0/16 meta l4proto udp jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+				nft_apply add rule ip ss_spec_mangle prerouting ip daddr 198.18.0.0/16 meta l4proto udp jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 			fi
 		fi
 		if [ -n "$MATCH_SET" ]; then
-			$NFT add rule ip ss_spec_mangle prerouting meta l4proto udp $EXT_ARGS $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule ip ss_spec_mangle prerouting meta l4proto udp $UDP_PORT_ARGS $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 		else
-			$NFT add rule ip ss_spec_mangle prerouting meta l4proto udp $EXT_ARGS jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+			nft_apply add rule ip ss_spec_mangle prerouting meta l4proto udp $UDP_PORT_ARGS jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 		fi
 	else
 		# Specific interface
 		for name in $Interface; do
-			IFNAME=$(uci -P /var/state get network."$name".ifname 2>/dev/null)
-			[ -z "$IFNAME" ] && IFNAME=$(uci -P /var/state get network."$name".device 2>/dev/null)
+			local IFNAME=$(get_real_ifname "$name")
 			if [ -n "$IFNAME" ]; then
 				if [ "$ENABLE_FAKE_IP" = "1" ]; then
 					if [ -n "$MATCH_SET" ]; then
-						$NFT add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 meta l4proto udp $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 meta l4proto udp $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 					else
-						$NFT add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 meta l4proto udp jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+						nft_apply add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" ip daddr 198.18.0.0/16 meta l4proto udp jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 					fi
 				fi
 				if [ -n "$MATCH_SET" ]; then
-					$NFT add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" meta l4proto udp $EXT_ARGS $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" meta l4proto udp $UDP_PORT_ARGS $MATCH_SET jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 				else
-					$NFT add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" meta l4proto udp $EXT_ARGS jump ss_spec_tproxy comment "\"$TAG\"" 2>/dev/null
+					nft_apply add rule ip ss_spec_mangle prerouting meta iifname "$IFNAME" meta l4proto udp $UDP_PORT_ARGS jump ss_spec_tproxy comment "\"$TAG\"" || return 1
 				fi
 			fi
 		done
@@ -1595,11 +1774,19 @@ tp_rule_nft() {
 tp_rule_iptables() {
 	# ============================================================
 	# DISABLE_UDP_RULES=1：纯 TCP 单节点场景
-	# 非 china UDP 80、443 直接 DROP，强制 QUIC 回落 TCP
+	# 非 china UDP 80、443 与 Fake-IP UDP 直接 REJECT，强制 QUIC 回落 TCP
 	# ============================================================
+	local UDP_PORT_ARGS=""
+
+	# 按 PROXY_PORTS 构造 UDP 端口匹配参数（与 tp_rule_nft 的 UDP_PORT_ARGS 语义一致）
+	if [ -n "$PROXY_PORTS" ]; then
+		UDP_PORT_ARGS="$PROXY_PORTS"
+	fi
+
 	if [ -z "$TPROXY" ] || [ "$DISABLE_UDP_RULES" = "1" ]; then
-		$ipt -t filter -N SS_SPEC_UDP_BLOCK 2>/dev/null
-		$ipt -t filter -F SS_SPEC_UDP_BLOCK
+		local ipt_filter="iptables -w -t filter"
+		$ipt_filter -N SS_SPEC_UDP_BLOCK 2>/dev/null
+		$ipt_filter -F SS_SPEC_UDP_BLOCK
 
 		# LAN_AC_IP match set
 		local MATCH_SET=""
@@ -1637,82 +1824,66 @@ tp_rule_iptables() {
 
 		# Build SS_SPEC_UDP_BLOCK chain
 		# Bypass the proxy core's own traffic
-		$ipt -t filter -A SS_SPEC_UDP_BLOCK -m mark --mark 255 -m comment --comment "$TAG" -j RETURN
+		$ipt_filter -A SS_SPEC_UDP_BLOCK -m mark --mark 255 -m comment --comment "$TAG" -j RETURN
 
 		# Bypass the upstream proxy server address
-		if [ -n "$server" ]; then
-			$ipt -t filter -A SS_SPEC_UDP_BLOCK -p udp -d "$server" -m comment --comment "$TAG" -j RETURN
-		fi
+		case "$server" in
+		*.*.*.*)
+			$ipt_filter -A SS_SPEC_UDP_BLOCK -p udp -d "$server" -m comment --comment "$TAG" -j RETURN
+			;;
+		esac
 
 		# Fake-IP: no UDP listener in TCP-only mode, reject it.
 		# Must be placed before the china/whitelist RETURN rules.
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$ipt -t filter -A SS_SPEC_UDP_BLOCK -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
+			$ipt_filter -A SS_SPEC_UDP_BLOCK -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
 		fi
 
 		# Bypass China / whitelist destinations
-		$ipt -t filter -A SS_SPEC_UDP_BLOCK -m set --match-set china dst -m comment --comment "$TAG" -j RETURN
-		$ipt -t filter -A SS_SPEC_UDP_BLOCK -m set --match-set whitelist dst -m comment --comment "$TAG" -j RETURN
+		$ipt_filter -A SS_SPEC_UDP_BLOCK -m set --match-set china dst -m comment --comment "$TAG" -j RETURN
+		$ipt_filter -A SS_SPEC_UDP_BLOCK -m set --match-set whitelist dst -m comment --comment "$TAG" -j RETURN
 
 		# Reject UDP/80 and UDP/443 (ICMP port-unreachable -> fast TCP fallback)
-		$ipt -t filter -A SS_SPEC_UDP_BLOCK -p udp --dport 80 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
-		$ipt -t filter -A SS_SPEC_UDP_BLOCK -p udp --dport 443 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
+		$ipt_filter -A SS_SPEC_UDP_BLOCK -p udp --dport 80 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
+		$ipt_filter -A SS_SPEC_UDP_BLOCK -p udp --dport 443 -m comment --comment "$TAG" -j REJECT --reject-with icmp-port-unreachable
 
 		# Allow all remaining UDP in this chain (only 80/443 + fake-IP are rejected)
-		$ipt -t filter -A SS_SPEC_UDP_BLOCK -m comment --comment "$TAG" -j RETURN
+		$ipt_filter -A SS_SPEC_UDP_BLOCK -m comment --comment "$TAG" -j RETURN
 
-		# Attach to FORWARD
+		# Attach to FORWARD via single custom chain SS_SPEC_UDP_FORWARD
+		$ipt_filter -N SS_SPEC_UDP_FORWARD 2>/dev/null
+		$ipt_filter -F SS_SPEC_UDP_FORWARD
 		if [ -z "$Interface" ]; then
-			if [ -n "$MATCH_SET" ]; then
-				$ipt -t filter -I FORWARD 1 -p udp $EXT_ARGS $MATCH_SET -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-			else
-				$ipt -t filter -I FORWARD 1 -p udp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-			fi
 			if [ "$ENABLE_FAKE_IP" = "1" ]; then
-				if [ -n "$MATCH_SET" ]; then
-					$ipt -t filter -I FORWARD 1 -p udp $MATCH_SET -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-				else
-					$ipt -t filter -I FORWARD 1 -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-				fi
+				$ipt_filter -A SS_SPEC_UDP_FORWARD -p udp $MATCH_SET -d 198.18.0.0/16 -j SS_SPEC_UDP_BLOCK
 			fi
+			$ipt_filter -A SS_SPEC_UDP_FORWARD -p udp $UDP_PORT_ARGS $MATCH_SET -j SS_SPEC_UDP_BLOCK
 		else
 			for name in $Interface; do
 				local IFNAME=$(get_real_ifname "$name")
-				if [ -n "$MATCH_SET" ]; then
-					$ipt -t filter -I FORWARD 1 ${IFNAME:+-i $IFNAME} -p udp $EXT_ARGS $MATCH_SET -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-				else
-					$ipt -t filter -I FORWARD 1 ${IFNAME:+-i $IFNAME} -p udp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-				fi
-				if [ "$ENABLE_FAKE_IP" = "1" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$ipt -t filter -I FORWARD 1 ${IFNAME:+-i $IFNAME} -p udp $MATCH_SET -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-					else
-						$ipt -t filter -I FORWARD 1 ${IFNAME:+-i $IFNAME} -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
+				if [ -n "$IFNAME" ]; then
+					if [ "$ENABLE_FAKE_IP" = "1" ]; then
+						$ipt_filter -A SS_SPEC_UDP_FORWARD ${IFNAME:+-i $IFNAME} -p udp $MATCH_SET -d 198.18.0.0/16 -j SS_SPEC_UDP_BLOCK
 					fi
+					$ipt_filter -A SS_SPEC_UDP_FORWARD ${IFNAME:+-i $IFNAME} -p udp $UDP_PORT_ARGS $MATCH_SET -j SS_SPEC_UDP_BLOCK
 				fi
 			done
 		fi
+		$ipt_filter -I FORWARD 1 -m comment --comment "$TAG" -j SS_SPEC_UDP_FORWARD
 
-		# Attach to OUTPUT
+		# Attach to OUTPUT via single custom chain SS_SPEC_UDP_FILTER_OUT
+		# (router-originated traffic must NOT be gated by LAN_AC_IP $MATCH_SET)
 		case "$OUTPUT" in
 			1 | 2)
-				if [ -n "$MATCH_SET" ]; then
-					if ! $ipt -t filter -I OUTPUT 1 -p udp $EXT_ARGS $MATCH_SET -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK; then
-						loger 3 "Failed to attach SS_SPEC_UDP_BLOCK to OUTPUT."
-						return 1
-					fi
-				else
-					if ! $ipt -t filter -I OUTPUT 1 -p udp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK; then
-						loger 3 "Failed to attach SS_SPEC_UDP_BLOCK to OUTPUT."
-						return 1
-					fi
-				fi
+				$ipt_filter -N SS_SPEC_UDP_FILTER_OUT 2>/dev/null
+				$ipt_filter -F SS_SPEC_UDP_FILTER_OUT
 				if [ "$ENABLE_FAKE_IP" = "1" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$ipt -t filter -I OUTPUT 1 -p udp $MATCH_SET -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-					else
-						$ipt -t filter -I OUTPUT 1 -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_UDP_BLOCK
-					fi
+					$ipt_filter -A SS_SPEC_UDP_FILTER_OUT -p udp -d 198.18.0.0/16 -j SS_SPEC_UDP_BLOCK
+				fi
+				$ipt_filter -A SS_SPEC_UDP_FILTER_OUT -p udp $UDP_PORT_ARGS -j SS_SPEC_UDP_BLOCK
+				if ! $ipt_filter -I OUTPUT 1 -m comment --comment "$TAG" -j SS_SPEC_UDP_FILTER_OUT; then
+					loger 3 "Failed to attach SS_SPEC_UDP_FILTER_OUT to OUTPUT."
+					return 1
 				fi
 				;;
 		esac
@@ -1721,16 +1892,16 @@ tp_rule_iptables() {
 	fi
 
 	# set up routing table for tproxy
-	if ! ip rule show | grep -Eq "fwmark ${FWMARK}.*lookup 999"; then
-		ip rule add fwmark ${FWMARK} table 999 priority 999 2>/dev/null
-	fi
-
-	if ! ip route show table 999 | grep -Eq "^local.*dev lo"; then
-		ip route add local 0.0.0.0/0 dev lo table 999 2>/dev/null
-	fi
+	ipv4_policy_apply || {
+		loger 3 "Failed to install IPv4 TPROXY policy routing"
+		return 1
+	}
 
 	$ipt -N SS_SPEC_TPROXY 2>/dev/null
 	$ipt -F SS_SPEC_TPROXY
+
+	$ipt -A SS_SPEC_TPROXY -m mark --mark 255 -j RETURN
+	$ipt -A SS_SPEC_TPROXY -p udp --dport 53 -j RETURN
 
 	local MATCH_SET=""
 	if [ -n "$LAN_AC_IP" ]; then
@@ -1747,10 +1918,9 @@ tp_rule_iptables() {
 			;;
 		esac
 	fi
-	ipset -! -R <<-EOF || return 1
-		create ss_spec_lan_ac hash:net
-		$(for ip in ${LAN_AC_IP#?}; do echo "add ss_spec_lan_ac $ip"; done)
-	EOF
+	ipset create ss_spec_lan_ac hash:net -exist 2>/dev/null || return 1
+	ipset flush ss_spec_lan_ac 2>/dev/null
+	ipset_add_ipv4_list ss_spec_lan_ac ${LAN_AC_IP#?}
 
 	for net in \
 		0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
@@ -1758,26 +1928,32 @@ tp_rule_iptables() {
 	do
 		$ipt -A SS_SPEC_TPROXY -p udp -d "$net" -j RETURN
 	done
-
-	$ipt -A SS_SPEC_TPROXY -p udp --dport 53 -j RETURN
-
-	[ -n "$SERVER" ] && $ipt -A SS_SPEC_TPROXY -p udp ! --dport 53 -d "$SERVER" -j RETURN
-	# Add $SERVER to whitelist.
-	[ -n "$SERVER" ] && [ "$server" != "$SERVER" ] && ipset -! add whitelist "$SERVER"
+	case "$server" in
+	*.*.*.*)
+		$ipt -A SS_SPEC_TPROXY -p udp ! --dport 53 -d "$server" -j RETURN
+		;;
+	esac
+	case "$SERVER" in
+	*.*.*.*)
+		[ "$server" != "$SERVER" ] && $ipt -A SS_SPEC_TPROXY -p udp ! --dport 53 -d "$SERVER" -j RETURN
+		[ "$server" != "$SERVER" ] && ipset add whitelist "$SERVER" -exist >/dev/null 2>&1
+		;;
+	esac
 	# Add xhttp to whitelist
 	if [ -s "${xhttp_ip:=/etc/ssrplus/xhttp_address.txt}" ]; then
 		while IFS= read -r ip || [ -n "$ip" ]; do
-			ip=$(printf '%s' "$ip" | tr -d '\r')
+			ip=$(printf '%s' "$ip" | tr -d '\r' | sed 's/#.*//; s/[[:space:]]//g')
 			case "$ip" in
-				''|\#*) continue ;;
+				''|*:*) continue ;;
+				*.*.*.*) ipset add whitelist "$ip" -exist >/dev/null 2>&1 ;;
 			esac
-			ipset add whitelist "$ip" -exist >/dev/null 2>&1
 		done < "$xhttp_ip"
 	fi
-	# whitelist dst RETURN
+	# Access control: blacklist -> whitelist -> bplan -> fake-ip -> fplan (matching tp_rule_nft)
+	$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set blacklist dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
+	$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set blacklist_domain dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 	$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set whitelist dst -j RETURN
-
-	# bplan src RETURN
+	$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set whitelist_domain dst -j RETURN
 	$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set bplan src -j RETURN
 
 	# 对 Fake-IP 进行 TPROXY 重定向 (受 LAN 访问控制限制)
@@ -1792,45 +1968,29 @@ tp_rule_iptables() {
 	# fplan dst TPROXY
 	$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set fplan src -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 
-	# blacklist dst TPROXY （ipset_iptables function created.）
-	$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set blacklist dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-
 	case "$RUNMODE" in
 	router)
+		ipset create ss_spec_wan_ac hash:net -exist 2>/dev/null || return 1
+		ipset flush ss_spec_wan_ac 2>/dev/null
 		ipset -! -R <<-EOF || return 1
-			create ss_spec_wan_ac hash:net
 			$(gen_spec_iplist | sed -e "s/^/add ss_spec_wan_ac /")
 		EOF
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set ss_spec_wan_ac dst -j RETURN
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set china dst -j RETURN
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set gmlan src -m set ! --match-set china dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# 80 端口规则：非国内 IP 的 80 端口，走 TPROXY
-		#$ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j DROP
+		# 80/443 端口规则：非国内 IP 的 80/443 端口，走 TPROXY
 		$ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# 443 端口规则：非国内 IP 的 443 端口，走 TPROXY
-		#$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j DROP
-		#$ipt -I SS_SPEC_TPROXY -p udp --dport 443 -m set ! --match-set china dst -j DROP # 禁用国外 quic
-		$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK} # 启用国外 quic
-		# 保留海外 QUIC 代理
-		# $ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# $ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# $ipt -A SS_SPEC_TPROXY -p udp -m set ! --match-set china dst --dport 80 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# $ipt -A SS_SPEC_TPROXY -p udp -m set ! --match-set china dst --dport 443 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
+		$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set ! --match-set ss_spec_wan_ac dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		;;
 	gfw)
+		ipset create gfwlist hash:net -exist 2>/dev/null || return 1
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set china dst -j RETURN
 		$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -m set --match-set gfwlist dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		$ipt -A SS_SPEC_TPROXY -p udp -m set --match-set gmlan src -m set ! --match-set china dst -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# 80 端口规则：非国内 IP 的 80 端口，走 TPROXY
-		# $ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j DROP
+		# 80/443 端口规则：非国内 IP 的 80/443 端口，走 TPROXY
 		$ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# 443 端口规则：非国内 IP 的 443 端口，走 TPROXY
-		# $ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j DROP
 		$ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# 保留海外 QUIC 代理
-		# $ipt -A SS_SPEC_TPROXY -p udp --dport 80 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
-		# $ipt -A SS_SPEC_TPROXY -p udp --dport 443 -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 		;;
 	all)
 		$ipt -A SS_SPEC_TPROXY -p udp $PROXY_PORTS -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
@@ -1838,75 +1998,86 @@ tp_rule_iptables() {
 	esac
 
 	# ============================================================
-	# 路由器自身 OUTPUT 链
-	# ------------------------------------------------------------
-	# - 仅在 TPROXY 启用时添加
-	# - 排除核心自己的出站（mark 255）
-	# - 排除上游/旁路目标（whitelist、$SERVER、china）
-	# - 只对"国外 UDP 443"打 mark
+	# 路由器自身 OUTPUT 链（使用自定义链 SS_SPEC_UDP_OUTPUT + 单条跳转，
+	# 支持 OUTPUT=1 与 OUTPUT=2，防止 gen_include_iptables 反转顺序）
 	# ============================================================
-	if [ "$OUTPUT" = "1" ] && [ -n "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
-		# 放行 Loopback 本地回环网络
+	if { [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; } && [ -n "$TPROXY" ] && [ "$DISABLE_UDP_RULES" != "1" ]; then
+		$ipt -N SS_SPEC_UDP_OUTPUT 2>/dev/null
+		$ipt -F SS_SPEC_UDP_OUTPUT
+
+		# 优先放行 DNS 与代理内核自身流量 (mark 255)
+		$ipt -A SS_SPEC_UDP_OUTPUT -p udp --dport 53 -j RETURN
+		$ipt -A SS_SPEC_UDP_OUTPUT -m mark --mark 255 -j RETURN
+
+		# 放行 Loopback / 内网 / 私有 / 组播 / 保留网段
 		for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
 			172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
-			$ipt -A OUTPUT -p udp -d "$net" -m comment --comment "$TAG" -j RETURN
+			$ipt -A SS_SPEC_UDP_OUTPUT -p udp -d "$net" -j RETURN
 		done
 
 		# 排除上游代理服务器 IP 及白名单
-		[ -n "$SERVER" ] && $ipt -A OUTPUT -p udp ! --dport 53 -d "$SERVER" -m comment --comment "$TAG" -j RETURN
-		$ipt -A OUTPUT -p udp -m set --match-set whitelist dst -m comment --comment "$TAG" -j RETURN
+		case "$server" in
+		*.*.*.*)
+			$ipt -A SS_SPEC_UDP_OUTPUT -p udp ! --dport 53 -d "$server" -j RETURN
+			;;
+		esac
+		case "$SERVER" in
+		*.*.*.*)
+			[ "$server" != "$SERVER" ] && $ipt -A SS_SPEC_UDP_OUTPUT -p udp ! --dport 53 -d "$SERVER" -j RETURN
+			;;
+		esac
+		$ipt -A SS_SPEC_UDP_OUTPUT -p udp -m set --match-set whitelist dst -j RETURN
+		$ipt -A SS_SPEC_UDP_OUTPUT -p udp -m set --match-set whitelist_domain dst -j RETURN
 
-		# 4) 排除国内 IP
-		$ipt -A OUTPUT -p udp -m set --match-set china dst -m comment --comment "$TAG" -j RETURN
-
-		# 放行代理内核自身发出的其余所有 mark 255 流量 (防止代理自吞)
-		$ipt -A OUTPUT -p udp -m mark --mark 255 -m comment --comment "$TAG" -j RETURN
-
-		# fake-ip
+		# Fake-IP 优先打 mark 并 RETURN
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			$ipt -A OUTPUT -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j MARK --set-mark ${FWMARK}
+			$ipt -A SS_SPEC_UDP_OUTPUT -p udp -d 198.18.0.0/16 -j MARK --set-mark ${FWMARK}
+			$ipt -A SS_SPEC_UDP_OUTPUT -p udp -d 198.18.0.0/16 -j RETURN
 		fi
 
-		# 对非 china 目标 80、443 端口的 UDP 打 mark
-		$ipt -A OUTPUT -p udp --dport 80 -m comment --comment "$TAG" -j MARK --set-mark ${FWMARK}
-		$ipt -A OUTPUT -p udp --dport 443 -m comment --comment "$TAG" -j MARK --set-mark ${FWMARK}
+		# OUTPUT=1 排除国内 IP；OUTPUT=2 全局代理
+		if [ "$OUTPUT" = "1" ]; then
+			$ipt -A SS_SPEC_UDP_OUTPUT -p udp -m set --match-set china dst -j RETURN
+		fi
+
+		# 对目标 80、443 端口（及 OUTPUT=2 全局端口）的 UDP 打 mark
+		$ipt -A SS_SPEC_UDP_OUTPUT -p udp --dport 80 -j MARK --set-mark ${FWMARK}
+		$ipt -A SS_SPEC_UDP_OUTPUT -p udp --dport 443 -j MARK --set-mark ${FWMARK}
+		if [ "$OUTPUT" = "2" ]; then
+			$ipt -A SS_SPEC_UDP_OUTPUT -p udp $PROXY_PORTS -j MARK --set-mark ${FWMARK}
+		fi
+
+		$ipt -I OUTPUT 1 -m comment --comment "$TAG" -j SS_SPEC_UDP_OUTPUT
+	fi
+
+	# mangle PREROUTING 分发（使用自定义链 SS_SPEC_UDP_PREROUTING + 单条跳转）
+	$ipt -N SS_SPEC_UDP_PREROUTING 2>/dev/null
+	$ipt -F SS_SPEC_UDP_PREROUTING
+
+	# 本机 OUTPUT 打标后经 table 999 回环重入 PREROUTING 的 UDP 流量，
+	# 必须先于 Interface 和 LAN_AC_IP ($MATCH_SET) 直接 TPROXY。
+	if [ "$OUTPUT" = "1" ] || [ "$OUTPUT" = "2" ]; then
+		$ipt -A SS_SPEC_UDP_PREROUTING -i lo -p udp -m mark --mark ${FWMARK} -j TPROXY --on-port "$LOCAL_PORT" --tproxy-mark ${FWMARK}
 	fi
 
 	if [ -z "$Interface" ]; then
-		# Global rules
-		if [ -n "$MATCH_SET" ]; then
-			$ipt -I PREROUTING 1 -p udp $EXT_ARGS $MATCH_SET -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-		else
-			$ipt -I PREROUTING 1 -p udp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-		fi
-		# fake-ip
 		if [ "$ENABLE_FAKE_IP" = "1" ]; then
-			if [ -n "$MATCH_SET" ]; then
-				$ipt -I PREROUTING 1 -p udp $MATCH_SET -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-			else
-				$ipt -I PREROUTING 1 -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-			fi
+			$ipt -A SS_SPEC_UDP_PREROUTING -p udp $MATCH_SET -d 198.18.0.0/16 -j SS_SPEC_TPROXY
 		fi
+		$ipt -A SS_SPEC_UDP_PREROUTING -p udp $UDP_PORT_ARGS $MATCH_SET -j SS_SPEC_TPROXY
 	else
 		for name in $Interface; do
 			local IFNAME=$(get_real_ifname "$name")
 			if [ -n "$IFNAME" ]; then
-				if [ -n "$MATCH_SET" ]; then
-					$ipt -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p udp $EXT_ARGS $MATCH_SET -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-				else
-					$ipt -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p udp $EXT_ARGS -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-				fi
-				# fake-ip
 				if [ "$ENABLE_FAKE_IP" = "1" ]; then
-					if [ -n "$MATCH_SET" ]; then
-						$ipt -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p udp $MATCH_SET -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-					else
-						$ipt -I PREROUTING 1 ${IFNAME:+-i $IFNAME} -p udp -d 198.18.0.0/16 -m comment --comment "$TAG" -j SS_SPEC_TPROXY
-					fi
+					$ipt -A SS_SPEC_UDP_PREROUTING ${IFNAME:+-i $IFNAME} -p udp $MATCH_SET -d 198.18.0.0/16 -j SS_SPEC_TPROXY
 				fi
+				$ipt -A SS_SPEC_UDP_PREROUTING ${IFNAME:+-i $IFNAME} -p udp $UDP_PORT_ARGS $MATCH_SET -j SS_SPEC_TPROXY
 			fi
 		done
 	fi
+
+	$ipt -I PREROUTING 1 -m comment --comment "$TAG" -j SS_SPEC_UDP_PREROUTING
 
 	return $?
 }
@@ -1956,32 +2127,28 @@ gen_include_nft() {
 	# Generate nftables include file for firewall4
 	[ -n "$FWI" ] && echo '#!/bin/sh' >"$FWI"
 	cat <<-EOF >>"$FWI"
-		# Clear existing ss_spec tables
-		nft delete table inet ss_spec 2>/dev/null
-		nft delete table ip ss_spec 2>/dev/null
-		nft delete table ip ss_spec_mangle 2>/dev/null
-		nft delete table ip ss_spec_filter 2>/dev/null
-
 		# Restore shadowsocks nftables rules from persistent file
-		if [ -f "/usr/share/nftables.d/ruleset-post/99-shadowsocksr.nft" ]; then
+		if [ -s "/usr/share/nftables.d/ruleset-post/99-shadowsocksr.nft" ]; then
+			nft delete table inet ss_spec 2>/dev/null
+			nft delete table ip ss_spec 2>/dev/null
+			nft delete table ip ss_spec_mangle 2>/dev/null
+			nft delete table ip ss_spec_filter 2>/dev/null
 			nft -f /usr/share/nftables.d/ruleset-post/99-shadowsocksr.nft
-		else
-			# Fallback: restore from current ruleset (filtered)
-			nft list ruleset | awk '/^table (inet|ip) ss_spec/{flag=1} /^table / && !/^table (inet|ip) ss_spec/{flag=0} flag' | nft -f -
 		fi
 	EOF
 	chmod +x "$FWI"
 }
 
 gen_include_iptables() {
+	[ -n "$FWI" ] && echo '#!/bin/sh' >"$FWI"
 	extract_rules() {
 		echo "*$1"
-		iptables-save -t $1 | grep SS_SPEC_ | sed -e "s/^-A \(OUTPUT\|PREROUTING\|FORWARD\)/-I \1 1/"
+		iptables-save -t "$1" | grep SS_SPEC_ | sed -e "s/^-A \(OUTPUT\|PREROUTING\|FORWARD\)/-I \1 1/"
 		echo 'COMMIT'
 	}
-	cat <<-EOF >>$FWI
-		iptables-save -c | grep -v "SS_SPEC" | iptables-restore -c
-		iptables-restore -n <<-EOT
+	cat <<-EOF >>"$FWI"
+		iptables-save -c | grep -v "SS_SPEC" | iptables-restore -w -c
+		iptables-restore -w -n <<-EOT
 		$(extract_rules nat)
 		$(extract_rules mangle)
 		$(extract_rules filter)
@@ -1989,6 +2156,7 @@ gen_include_iptables() {
 	EOF
 
 	ipv6_gen_include || return 1
+	chmod +x "$FWI"
 }
 
 # Check nftables rules status
@@ -2007,7 +2175,7 @@ check_nftables_status() {
 	fi
 
 	# Check if basic rules exist
-	if ! $NFT list table inet ss_spec 2>/dev/null | grep -q "chain.*ss_spec_wan_ac" || \
+	if ! $NFT list table inet ss_spec 2>/dev/null | grep -q "chain.*ss_spec_wan_ac_chain" || \
 	   ! $NFT list table inet ss_spec 2>/dev/null | grep -q "jump.*ss_spec_wan_fw"; then
 		echo "Basic SSR rules missing"
 		return 1
@@ -2031,7 +2199,8 @@ compare_rules() {
 
 	# Check if ss_spec tables exist
 	if ! $NFT list table inet ss_spec >/dev/null 2>&1 && \
-	   ! $NFT list table ip ss_spec_mangle >/dev/null 2>&1; then
+	   ! $NFT list table ip ss_spec_mangle >/dev/null 2>&1 && \
+	   ! $NFT list table ip ss_spec_filter >/dev/null 2>&1; then
 		loger 6 "ss_spec tables missing, update needed"
 		return 1  # Need to update ss_spec table
 	fi
@@ -2054,14 +2223,18 @@ compare_rules() {
 		return 1  # Export failed, need update
 	fi
 
-	# Compare current rules with rules in persistence file
-	if ! cmp -s "$rules_file" "$NFTABLES_RULES_FILE"; then
+	# Compare normalized table rules (ignore header comments and blank lines)
+	local persist_norm=$(mktemp)
+	grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$NFTABLES_RULES_FILE" > "$persist_norm" 2>/dev/null
+	local rules_norm=$(mktemp)
+	grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$rules_file" > "$rules_norm" 2>/dev/null
+	if ! cmp -s "$rules_norm" "$persist_norm"; then
 		loger 6 "Rules differ, update needed"
-		rm -f "$rules_file"
+		rm -f "$rules_file" "$persist_norm" "$rules_norm"
 		return 1  # Need update
 	fi
 
-	rm -f "$rules_file"
+	rm -f "$rules_file" "$persist_norm" "$rules_norm"
 	loger 6 "Rules unchanged, no update needed"
 	return 0  # No update needed
 }
@@ -2069,22 +2242,19 @@ compare_rules() {
 append_nftables_comment() {
 	local name="$1"
 	local value
+	local target_file="${3:-$NFTABLES_RULES_FILE}"
 	value=$(printf '%s' "$2" | tr '\r\n' '  ')
-	printf '# %s: %s\n' "$name" "$value" >> "$NFTABLES_RULES_FILE"
+	printf '# %s: %s\n' "$name" "$value" >> "$target_file"
 }
 
-# Auto-update persistence rules
+# Auto-update persistence rules (atomic write via temporary file)
 persist_nftables_rules() {
 	if [ "$USE_NFT" != "1" ]; then
 		return 0
 	fi
 
-	# Force update: skip comparison check and delete old file
-	if [ "$FORCE_UPDATE" = "1" ]; then
-		loger 6 "Force update requested, removing old persistence file"
-		rm -f "$NFTABLES_RULES_FILE" 2>/dev/null
-	# Otherwise, if persistence file exists, compare rules
-	elif [ -f "$NFTABLES_RULES_FILE" ]; then
+	# If not forced and persistence file exists, skip when unchanged
+	if [ "$FORCE_UPDATE" != "1" ] && [ -f "$NFTABLES_RULES_FILE" ]; then
 		if compare_rules; then
 			loger 6 "Rules unchanged, skipping persistence update"
 			return 0
@@ -2095,27 +2265,28 @@ persist_nftables_rules() {
 
 	# Ensure directory exists
 	mkdir -p "$NFTABLES_RULES_DIR" 2>/dev/null
+	local tmp_persist="${NFTABLES_RULES_FILE}.tmp.$$"
 
-	# Generate nftables rule file
-	cat <<-'EOF' > "$NFTABLES_RULES_FILE"
+	# Generate nftables rule file into temporary file first
+	cat <<-'EOF' > "$tmp_persist"
 		#!/usr/sbin/nft -f
 
 		# ShadowsocksR nftables rules
 		# Generated by ssr-rules script
 	EOF
 
-	echo "# Auto-updated: $(date)" >> "$NFTABLES_RULES_FILE"
-	echo "# IPv6 schema: 1" >> "$NFTABLES_RULES_FILE"
-	echo "# IPv6 support: $(uci_get_by_type global ipv6_support 0)" >> "$NFTABLES_RULES_FILE"
-	echo "# Runmode: ${RUNMODE:-$(normalize_run_mode)}" >> "$NFTABLES_RULES_FILE"
-	echo "# Server: $server, Port: $local_port" >> "$NFTABLES_RULES_FILE"
-	append_nftables_comment "WAN_BP_IP" "$WAN_BP_IP"
-	append_nftables_comment "LAN_AC_IP" "$LAN_AC_IP"
-	append_nftables_comment "LAN_BP_IP" "$LAN_BP_IP"
-	append_nftables_comment "WAN_FW_IP" "$WAN_FW_IP"
-	append_nftables_comment "LAN_FP_IP" "$LAN_FP_IP"
-	append_nftables_comment "LAN_GM_IP" "$LAN_GM_IP"
-	echo "" >> "$NFTABLES_RULES_FILE"
+	echo "# Auto-updated: $(date)" >> "$tmp_persist"
+	echo "# IPv6 schema: 1" >> "$tmp_persist"
+	echo "# IPv6 support: $(uci_get_by_type global ipv6_support 0)" >> "$tmp_persist"
+	echo "# Runmode: ${RUNMODE:-$(normalize_run_mode)}" >> "$tmp_persist"
+	echo "# Server: $server, Port: $local_port" >> "$tmp_persist"
+	append_nftables_comment "WAN_BP_IP" "$WAN_BP_IP" "$tmp_persist"
+	append_nftables_comment "LAN_AC_IP" "$LAN_AC_IP" "$tmp_persist"
+	append_nftables_comment "LAN_BP_IP" "$LAN_BP_IP" "$tmp_persist"
+	append_nftables_comment "WAN_FW_IP" "$WAN_FW_IP" "$tmp_persist"
+	append_nftables_comment "LAN_FP_IP" "$LAN_FP_IP" "$tmp_persist"
+	append_nftables_comment "LAN_GM_IP" "$LAN_GM_IP" "$tmp_persist"
+	echo "" >> "$tmp_persist"
 
 	local HAS_RULES=0
 
@@ -2126,7 +2297,7 @@ persist_nftables_rules() {
 			echo ""
 			echo "# inet ss_spec table for main rules"
 			$NFT list table inet ss_spec 2>/dev/null
-		} >> "$NFTABLES_RULES_FILE"
+		} >> "$tmp_persist"
 		HAS_RULES=1
 	fi
 
@@ -2136,7 +2307,7 @@ persist_nftables_rules() {
 			echo ""
 			echo "# ip ss_spec_mangle table for TPROXY rules"
 			$NFT list table ip ss_spec_mangle 2>/dev/null
-		} >> "$NFTABLES_RULES_FILE"
+		} >> "$tmp_persist"
 		HAS_RULES=1
 	fi
 
@@ -2146,19 +2317,22 @@ persist_nftables_rules() {
 			echo ""
 			echo "# ip ss_spec_filter table for TCP-only rules"
 			$NFT list table ip ss_spec_filter 2>/dev/null
-		} >> "$NFTABLES_RULES_FILE"
+		} >> "$tmp_persist"
 		HAS_RULES=1
 	fi
 
-	# Check if rules were exported successfully
-	if [ $HAS_RULES -eq 0 ] || [ ! -s "$NFTABLES_RULES_FILE" ] || ! grep -q "table" "$NFTABLES_RULES_FILE" 2>/dev/null; then
+	# Check if rules were exported successfully; never clobber existing persistence file on failure
+	if [ $HAS_RULES -eq 0 ] || [ ! -s "$tmp_persist" ] || ! grep -q "table" "$tmp_persist" 2>/dev/null; then
 		loger 4 "No ss_spec nftables rules found to persist"
-		rm -f "$NFTABLES_RULES_FILE" 2>/dev/null
+		rm -f "$tmp_persist" 2>/dev/null
 		return 1
 	fi
 
-	# Set file permissions
-	chmod 644 "$NFTABLES_RULES_FILE" 2>/dev/null
+	chmod 644 "$tmp_persist" 2>/dev/null
+	mv -f "$tmp_persist" "$NFTABLES_RULES_FILE" 2>/dev/null || {
+		rm -f "$tmp_persist" 2>/dev/null
+		return 1
+	}
 
 	# Log success information
 	local TABLES=$(grep "^table" "$NFTABLES_RULES_FILE" | awk '{print $2 " " $3}' | tr '\n' ',' | sed 's/,$//')
@@ -2178,21 +2352,19 @@ start_auto_update_daemon() {
 	# Stop already running daemon
 	stop_auto_update_daemon
 
-	# Start daemon directly in background
+	# Start daemon directly in background (close lock FD 1000 if inherited)
 	(
-		logger -t ssr-rules[daemon] "Auto-update daemon started - PID: $$"
-		echo $$ > "/var/run/ssr-rules-daemon.pid"
-
+		exec 1000>&- 2>/dev/null
 		while true; do
 			sleep "$AUTO_UPDATE_INTERVAL"
 			if [ -x "/usr/bin/ssr-rules" ]; then
-				# -C returns 0 if rules are OK, non-zero if need update
+				# If kernel ss_spec tables disappeared (e.g. fw4 reload), restore from persistence first!
 				if ! /usr/bin/ssr-rules -C >/dev/null 2>&1; then
-					logger -t ssr-rules[daemon] "Rules changed or missing, updating persistence"
-					if /usr/bin/ssr-rules -P >/dev/null 2>&1; then
-						logger -t ssr-rules[daemon] "Persistence rules updated successfully"
+					logger -t ssr-rules[daemon] "ss_spec tables missing or incomplete, restoring from persistence"
+					if /usr/bin/ssr-rules -R >/dev/null 2>&1; then
+						logger -t ssr-rules[daemon] "NFTables rules restored from persistence"
 					else
-						logger -t ssr-rules[daemon] "Failed to update persistence"
+						logger -t ssr-rules[daemon] "Failed to restore persistence rules"
 					fi
 				fi
 			else
@@ -2200,15 +2372,17 @@ start_auto_update_daemon() {
 				exit 1
 			fi
 		done
-	) &
+	) </dev/null >/dev/null 2>&1 &
 
 	local DAEMON_PID=$!
-	sleep 2
+	echo "$DAEMON_PID" > "/var/run/ssr-rules-daemon.pid"
+	sleep 1
 
 	if kill -0 "$DAEMON_PID" 2>/dev/null; then
 		loger 6 "Auto-update daemon started with PID: $DAEMON_PID"
 		return 0
 	else
+		rm -f "/var/run/ssr-rules-daemon.pid" 2>/dev/null
 		loger 3 "Auto-update daemon failed to start"
 		return 1
 	fi
@@ -2237,10 +2411,7 @@ force_update_persistence() {
 		return 0
 	fi
 
-	# Remove existing rule file to ensure recreation
-	rm -f "$NFTABLES_RULES_FILE" 2>/dev/null
-
-	# Call persistence function
+	FORCE_UPDATE=1
 	if persist_nftables_rules; then
 		loger 5 "Persistence update completed successfully"
 		return 0
@@ -2270,6 +2441,14 @@ restore_from_persistence() {
 		return 1
 	fi
 
+	# The access-control chain was renamed to avoid colliding with the
+	# ss_spec_wan_ac set. Never load a snapshot containing the legacy chain:
+	# the normal rule-application path will fall back to a full rebuild.
+	if ! grep -qE '^[[:space:]]*chain[[:space:]]+ss_spec_wan_ac_chain([[:space:]]|\{)' "$NFTABLES_RULES_FILE"; then
+		loger 6 "Persistence snapshot has an obsolete WAN access-control chain; rebuilding rules"
+		return 1
+	fi
+
 	if grep -q 'set gfwlist6 {' "$NFTABLES_RULES_FILE" ||
 	   ! grep -q '^# IPv6 schema: 1$' "$NFTABLES_RULES_FILE" ||
 	   ! grep -q "^# IPv6 support: $(uci_get_by_type global ipv6_support 0)$" "$NFTABLES_RULES_FILE" || ipv6_enabled; then
@@ -2279,14 +2458,16 @@ restore_from_persistence() {
 
 	loger 6 "Restoring rules from persistence file"
 
-	# Cleanup existing rules
-	flush_r
+	# Cleanup existing SSRP-owned rules before restoring.
+	flush_r || {
+		loger 3 "Failed to clean existing rules before persistence restore"
+		return 1
+	}
 
 	# Restore rules from file
 	if $NFT -f "$NFTABLES_RULES_FILE" 2>/dev/null; then
 		if $NFT list chain ip ss_spec_mangle ss_spec_tproxy >/dev/null 2>&1; then
-			ip rule add fwmark "$FWMARK" table 999 priority 999 2>/dev/null
-			ip route replace local 0.0.0.0/0 dev lo table 999
+			ipv4_policy_apply || return 1
 		fi
 		loger 5 "Rules restored successfully from persistence file"
 		return 0
@@ -2320,7 +2501,8 @@ while getopts ":m:s:l:S:L:T:i:e:E:a:B:b:w:p:G:D:F:N:M:I:oOuUyfgrzAKPCRXh" arg; d
 		IGNORE_LIST=$OPTARG
 		;;
 	e)
-		EXT_ARGS=$OPTARG
+		# Retained for command-line compatibility; currently not consumed.
+		EXTRA_ARGS=$OPTARG
 		;;
 	E)
 		ENABLE_FAKE_IP=$OPTARG
@@ -2485,35 +2667,70 @@ fi
 # NOTE: returns 0 when mode CHANGED, 1 when UNCHANGED.
 runmode_change() {
 	local mode_file="/tmp/.ssr_run_mode"
-	local new_mode=""
+	local new_mode="$1"
 	local old_mode=""
 
-	# Get mode from parameters
-	if [ -n "$1" ]; then
-		new_mode="$1"
-	fi
+	[ -f "$mode_file" ] && old_mode=$(cat "$mode_file" 2>/dev/null)
+	[ "$old_mode" = "$new_mode" ] && [ -n "$old_mode" ] && return 1
+	return 0
+}
 
-	# Read previous run mode from file
-	if [ -f "$mode_file" ]; then
-		old_mode=$(cat "$mode_file" 2>/dev/null)
-	fi
+# Commit the state snapshot only after all rules have been applied and
+# (for nftables) the persistence file has been written successfully.
+commit_current_state() {
+	local tmp_suffix=".$$"
+	local files=""
+	local dst src backup existed
 
-	# Compare if mode changed
-	if [ "$old_mode" = "$new_mode" ] && [ -n "$old_mode" ]; then
-		# Mode unchanged
-		echo "$new_mode" > "$mode_file"  # Update file timestamp
-		loger 6 "Runmode unchanged: $new_mode"
-		return 1  # Return 1 means unchanged
-	else
-		# Mode changed or first run
-		echo "$new_mode" > "$mode_file"
-		if [ -n "$old_mode" ]; then
-			loger 6 "Runmode changed from '$old_mode' to '$new_mode'"
-		else
-			loger 6 "Runmode set to '$new_mode'"
+	write_state() {
+		dst="$1"
+		printf '%s\n' "$2" > "${dst}${tmp_suffix}" || return 1
+		files="$files $dst"
+	}
+
+	write_state "$ENABLE_FAKE_IP_STATE_FILE" "$ENABLE_FAKE_IP" || return 1
+	write_state "$ACTUAL_CORE_STATE_FILE" "$ACTUAL_CORE" || return 1
+	write_state "$TPROXY_STATE_FILE" "$TPROXY" || return 1
+	write_state "$PROXY_PORTS_STATE_FILE" "$PROXY_PORTS" || return 1
+	write_state "$WAN_BP_IP_STATE_FILE" "$(normalize_ip_list "$WAN_BP_IP")" || return 1
+	write_state "$LAN_AC_IP_STATE_FILE" "$(normalize_lan_ac_ip "$LAN_AC_IP")" || return 1
+	write_state "$LAN_BP_IP_STATE_FILE" "$(normalize_ip_list "$LAN_BP_IP")" || return 1
+	write_state "$WAN_FW_IP_STATE_FILE" "$(normalize_ip_list "$WAN_FW_IP")" || return 1
+	write_state "$LAN_FP_IP_STATE_FILE" "$(normalize_ip_list "$LAN_FP_IP")" || return 1
+	write_state "$LAN_GM_IP_STATE_FILE" "$(normalize_ip_list "$LAN_GM_IP")" || return 1
+	write_state "$XHTTP_FILE_STATE_FILE" "$XHTTP_FILE_EXISTS" || return 1
+	write_state "$XHTTP_FILE_HASH_FILE" "$XHTTP_FILE_HASH" || return 1
+	write_state "/tmp/.ssr_run_mode" "$RUNMODE" || return 1
+
+	# Back up the old snapshot before committing the staged files. If a rename
+	# fails, restore every old file so the next invocation still sees old state.
+	for dst in $files; do
+		if [ -f "$dst" ]; then
+			cp -p "$dst" "${dst}${tmp_suffix}.bak" || return 1
+			: > "${dst}${tmp_suffix}.had" || return 1
 		fi
-		return 0  # Return 0 means changed
-	fi
+	done
+
+	for dst in $files; do
+		if ! mv -f "${dst}${tmp_suffix}" "$dst"; then
+			for src in $files; do
+				if [ -f "${src}${tmp_suffix}.had" ]; then
+					mv -f "${src}${tmp_suffix}.bak" "$src"
+				else
+					rm -f "$src"
+				fi
+			done
+			for src in $files; do
+				rm -f "${src}${tmp_suffix}" "${src}${tmp_suffix}.bak" "${src}${tmp_suffix}.had"
+			done
+			return 1
+		fi
+	done
+
+	for dst in $files; do
+		rm -f "${dst}${tmp_suffix}.bak" "${dst}${tmp_suffix}.had"
+	done
+	return 0
 }
 
 # Main process
@@ -2537,6 +2754,9 @@ if [ -n "$local_port" ]; then
 		;;
 	2)
 		: ${LOCAL_PORT:?"You must assign a port for the udp relay server."}
+		if [ "$ACTUAL_CORE" = "mihomo" ]; then
+			LOCAL_PORT=$((LOCAL_PORT + 1))
+		fi
 		;;
 	esac
 
@@ -2755,19 +2975,18 @@ if [ -n "$local_port" ]; then
 		PERSISTENCE_EXISTS=0
 
 		# Trigger conditions:
-		# 1. TPROXY changes from empty ↔ has value
-		# 2. PROXY_PORTS changes from empty ↔ has value
+		# 1. TPROXY changed
+		# 2. PROXY_PORTS changed
 		# 3. Any IP list has changed
 		# 4. ENABLE_FAKE_IP state changed
 		# 5. ACTUAL_CORE changed
 		if [ "$ENABLE_FAKE_IP_CHANGED" = "1" ] || \
 		   [ "$ACTUAL_CORE_CHANGED" = "1" ] || \
-		   [ "$TPROXY_HAS_VALUE" != "$LAST_HAS_VALUE" ] || \
-		   [ "$PROXY_HAS_VALUE" != "$LAST_PROXY_HAS_VALUE" ] || \
+		   [ "$TPROXY" != "$LAST_TPROXY" ] || \
+		   [ "$PROXY_PORTS" != "$LAST_PROXY_PORTS" ] || \
 		   [ "$ANY_IP_LIST_CHANGED" = "1" ]; then
 			FORCE_RECREATE=1
 			loger 6 "TPROXY, PROXY_PORTS or any IP list changed → force rebuild rules"
-			rm -f "$NFTABLES_RULES_FILE" 2>/dev/null
 		else
 			# No FORCE_RECREATE triggered → check persistence file
 			if [ -f "$NFTABLES_RULES_FILE" ] && [ -s "$NFTABLES_RULES_FILE" ]; then
@@ -2779,19 +2998,7 @@ if [ -n "$local_port" ]; then
 			fi
 		fi
 
-		# STEP 4: Save current state
-		echo "$ENABLE_FAKE_IP" > "$ENABLE_FAKE_IP_STATE_FILE"
-		echo "$ACTUAL_CORE" > "$ACTUAL_CORE_STATE_FILE"
-		echo "$TPROXY" > "$TPROXY_STATE_FILE"
-		echo "$PROXY_PORTS" > "$PROXY_PORTS_STATE_FILE"
-		echo "$(normalize_ip_list "$WAN_BP_IP")" > "$WAN_BP_IP_STATE_FILE"
-		echo "$(normalize_lan_ac_ip "$LAN_AC_IP")" > "$LAN_AC_IP_STATE_FILE"
-		echo "$(normalize_ip_list "$LAN_BP_IP")" > "$LAN_BP_IP_STATE_FILE"
-		echo "$(normalize_ip_list "$WAN_FW_IP")" > "$WAN_FW_IP_STATE_FILE"
-		echo "$(normalize_ip_list "$LAN_FP_IP")" > "$LAN_FP_IP_STATE_FILE"
-		echo "$(normalize_ip_list "$LAN_GM_IP")" > "$LAN_GM_IP_STATE_FILE"
-		echo "$XHTTP_FILE_EXISTS" > "$XHTTP_FILE_STATE_FILE"
-		echo "$XHTTP_FILE_HASH" > "$XHTTP_FILE_HASH_FILE"
+		# STEP 4: Keep the previous state snapshot until rule application succeeds.
 
 		# STEP 5: Check if run mode changed
 		if runmode_change "$RUNMODE"; then
@@ -2804,17 +3011,16 @@ if [ -n "$local_port" ]; then
 
 		# STEP 6: Mode changed and persistence exists → delete once
 		if [ "$MODE_CHANGED" = "1" ] && [ "$PERSISTENCE_EXISTS" = "1" ]; then
-			loger 6 "Mode changed → removing persistence file"
-			rm -f "$NFTABLES_RULES_FILE"
+			loger 6 "Mode changed → persistence will be replaced after successful rebuild"
 			PERSISTENCE_EXISTS=0
 		fi
 
 		# STEP 7: FORCE_RECREATE priority → must rebuild rules
 		if [ "$FORCE_RECREATE" = "1" ]; then
 			loger 5 "Forced regeneration of NFTables rules"
-			if flush_r && ipset_r && fw_rule && ac_rule && tp_rule && ipv6_rules_apply && gen_include; then
+			if flush_r && ipset_r && fw_rule && ac_rule && tp_rule && ipv6_rules_apply && gen_include && \
+			   FORCE_UPDATE=1 && persist_nftables_rules && commit_current_state; then
 				loger 5 "NFT rules applied successfully (forced rebuild)"
-				persist_nftables_rules
 				[ "$ENABLE_AUTO_UPDATE" = "1" ] && start_auto_update_daemon
 				exit 0
 			else
@@ -2826,9 +3032,8 @@ if [ -n "$local_port" ]; then
 		# STEP 8: Persistence exists → try restore
 		if [ "$PERSISTENCE_EXISTS" = "1" ]; then
 			# Restore rules
-			if restore_from_persistence; then
+			if restore_from_persistence && gen_include && commit_current_state; then
 				loger 5 "NFT rules restored from persistence"
-				gen_include
 				[ "$ENABLE_AUTO_UPDATE" = "1" ] && start_auto_update_daemon
 				exit 0
 			else
@@ -2838,9 +3043,9 @@ if [ -n "$local_port" ]; then
 		fi
 
 		# STEP 9: Persistence doesn't exist or restore failed → generate new rules
-		if flush_r && ipset_r && fw_rule && ac_rule && tp_rule && ipv6_rules_apply && gen_include; then
+		if flush_r && ipset_r && fw_rule && ac_rule && tp_rule && ipv6_rules_apply && gen_include && \
+		   FORCE_UPDATE=1 && persist_nftables_rules && commit_current_state; then
 			loger 5 "NFTables rules applied successfully"
-			persist_nftables_rules
 			[ "$ENABLE_AUTO_UPDATE" = "1" ] && start_auto_update_daemon
 			exit 0
 		else
