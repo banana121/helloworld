@@ -3,7 +3,6 @@
 require "luci.sys"
 local ucursor = require "luci.model.uci".cursor()
 local json = require "luci.jsonc"
-local datatypes = require "luci.cbi.datatypes"
 
 -- An omitted value reaches us either as a missing argument or as an empty
 -- string, depending on whether the caller quoted the expansion. Empty strings
@@ -48,6 +47,10 @@ end
 local chain_local_port = split(chain, "/")[2] or "0"
 
 local server = ucursor:get_all("shadowsocksr", server_section)
+if not server then
+	io.stderr:write("gen_config.lua: server section not found: " .. tostring(server_section) .. "\n")
+	os.exit(1)
+end
 -- AnyTLS subscriptions previously used a standalone type with no launcher.
 if server.type == "anytls" then
 	server.type = "v2ray"
@@ -194,60 +197,140 @@ local function format_host_port(host, port)
 	return host .. ":" .. tostring(port)
 end
 
+local function is_ipv6_literal(addr)
+	if type(addr) ~= "string" or addr == "" or #addr > 39 then
+		return false
+	end
+	if not addr:match("^[%x:]+$") or addr:find(":::", 1, true) then
+		return false
+	end
+	if (addr:sub(1, 1) == ":" and addr:sub(1, 2) ~= "::")
+		or (addr:sub(-1) == ":" and addr:sub(-2) ~= "::") then
+		return false
+	end
+	local has_compression = addr:find("::", 1, true) ~= nil
+	if has_compression then
+		local _, count = addr:gsub("::", "")
+		if count ~= 1 then
+			return false
+		end
+	elseif addr:sub(1, 1) == ":" or addr:sub(-1) == ":" then
+		return false
+	end
+	local groups = 0
+	for group in addr:gmatch("[^:]+") do
+		if #group > 4 then
+			return false
+		end
+		groups = groups + 1
+	end
+	if has_compression then
+		return groups < 8
+	end
+	return groups == 8
+end
+
+local function parse_authority_host_port(target)
+	if type(target) ~= "string" then
+		return nil, nil
+	end
+	target = trim(target)
+	if target == "" then
+		return nil, nil
+	end
+	local host, port_str
+	if target:sub(1, 1) == "[" then
+		host, port_str = target:match("^%[([^%]]+)%]:(%d+)$")
+		if not host then
+			host = target:match("^%[([^%]]+)%]$")
+		end
+	elseif is_ipv6_literal(target) then
+		host = target
+	else
+		host, port_str = target:match("^([^:]+):(%d+)$")
+		if not host then
+			host = target:match("^([^:]+)$")
+		end
+	end
+	if not host or host == "" then
+		return nil, nil
+	end
+	local port = nil
+	if port_str then
+		local n = tonumber(port_str)
+		if not n or n < 1 or n > 65535 then
+			return nil, nil
+		end
+		port = n
+	end
+	return host, port
+end
+
 local function format_dns_server(proxy)
-	if not proxy or proxy == "" then
+	proxy = trim(proxy)
+	if proxy == "" then
 		return proxy
 	end
 
 	local scheme, rest = proxy:match("^([a-zA-Z0-9%+%-%.]+)://(.+)$")
 	if scheme then
 		scheme = scheme:lower()
+		local target, path = rest:match("^([^/%?#]+)(.*)$")
+		if not target or target == "" then
+			return nil
+		end
+		local host, port = parse_authority_host_port(target)
+		if not host then
+			return nil
+		end
 		if scheme == "tls" or scheme == "dot" then
-			if not rest:match(":%d+$") then
-				rest = rest .. ":853"
-			end
-			return "tls://" .. rest
-		elseif scheme == "https" or scheme == "doh" or scheme == "dohl" or scheme == "doq" or scheme == "doql" then
-			local host, path = rest:match("^([^/]+)(.*)$")
-			host = host or rest
+			return "tls://" .. format_host_port(host, port or 853)
+		elseif scheme == "https" or scheme == "doh" then
 			path = path or ""
 			if path == "" or path == "/" then
 				path = "/dns-query"
 			end
-			return "https://" .. host .. path
-		elseif scheme == "tcp" or scheme == "udp" then
-			if not rest:match(":%d+$") then
-				rest = rest .. ":53"
+			return "https://" .. format_host_port(host, port) .. path
+		elseif scheme == "dohl" or scheme == "https+local" then
+			path = path or ""
+			if path == "" or path == "/" then
+				path = "/dns-query"
 			end
-			return scheme .. "://" .. rest
+			return scheme .. "://" .. format_host_port(host, port) .. path
+		elseif scheme == "quic" or scheme == "doq" or scheme == "doql" or scheme == "quic+local" then
+			return scheme .. "://" .. format_host_port(host, port or 853)
+		elseif scheme == "tcp" or scheme == "udp" or scheme == "tcp+local" then
+			return scheme .. "://" .. format_host_port(host, port or 53)
 		else
 			return proxy
 		end
 	end
 
-	local host, port = proxy:match("^([^:]+):(%d+)$")
+	local host, port = parse_authority_host_port(proxy)
 	if host and port then
-		if port == "853" then
-			return "tls://" .. host .. ":853"
-		elseif port == "443" then
-			return "https://" .. host .. "/dns-query"
-		elseif port == "53" then
-			return host -- 53 端口输出纯 IP / Host (如 8.8.4.4)
+		if port == 853 then
+			return "tls://" .. format_host_port(host, 853)
+		elseif port == 443 then
+			return "https://" .. format_host(host) .. "/dns-query"
 		else
-			return "udp://" .. host .. ":" .. port
+			return "tcp://" .. format_host_port(host, port)
 		end
+	end
+
+	if host and is_ipv6_literal(host) then
+		return "tcp://" .. format_host_port(host, 53)
 	end
 
 	-- 确保包含字母，防止把 IP 当成域名
 	if proxy:match("[a-zA-Z]") and not proxy:match("[^%w%.%-]") then
-		local path = ""
-		if not proxy:match("/") then
-			path = "/dns-query"
-		end
-		return "https://" .. proxy .. path
+		return "https://" .. proxy .. "/dns-query"
 	end
 
-	return proxy
+	if host then
+		return "tcp://" .. format_host_port(host, 53)
+	end
+
+	return nil
 end
 
 -- 确保正确判断程序是否存在
@@ -524,117 +607,69 @@ local Xray = {
 	outbounds = {},
 }
 
-if server.type == "v2ray" and dns_mode == "7" and os.getenv("SSR_SWITCH_PROBE") ~= "1" then
-	local raw_servers_str = builtin_dns_server or "8.8.4.4:53"
+if server.type == "v2ray" and dns_mode == "7" and local_port ~= "0" and proto and proto:find("tcp") and os.getenv("SSR_SWITCH_PROBE") ~= "1" then
+	local raw_servers_str = trim(builtin_dns_server)
+	if raw_servers_str == "" then
+		raw_servers_str = "8.8.4.4:53"
+	end
 
 	local dns_servers = {}
-	local host_list = {}
-	local port_list = {}
-	local first_host = nil
-	local first_port = nil
+	local seen_servers = {}
+	local primary_plain_host, primary_plain_port = nil, nil
+	local first_host, first_port = nil, nil
 
-	-- 按逗号或空格分割多个 DNS 地址
-	for raw_server in string.gmatch(raw_servers_str, "[^,%s\r\n]+") do
-		if raw_server and raw_server ~= "" then
-			-- 1. 先进行格式化处理
-			local formatted = format_dns_server(raw_server)
+	-- 按逗号、分号或空白分割多个 DNS 地址
+	for raw_server in string.gmatch(raw_servers_str, "[^,;%s\r\n]+") do
+		local formatted = format_dns_server(raw_server)
+		if formatted and formatted ~= "" then
+			local scheme, rest = formatted:match("^([a-zA-Z0-9%+%-%.]+)://(.+)$")
+			local target = rest and rest:match("^([^/%?#]+)") or formatted
+			local host, port = parse_authority_host_port(target)
 
-			local host = nil
-			local port = nil
-
-			-- 2. 解析 host 和对应的实际端口
-			if formatted:match("^https://") then
-				local target = formatted:match("^https://([^/]+)")
-				if target:match(":%d+$") then
-					host, port = target:match("^([^:]+):(%d+)$")
-					port = tonumber(port)
-				else
-					host = target
-					port = 443
+			if host then
+				local default_port = 53
+				local is_plain = true
+				if scheme then
+					local s = scheme:lower()
+					if s == "https" or s == "doh" or s == "dohl" or s == "https+local" then
+						default_port = 443
+						is_plain = false
+					elseif s == "tls" or s == "dot" or s == "quic" or s == "doq" or s == "doql" or s == "quic+local" then
+						default_port = 853
+						is_plain = false
+					end
 				end
-			elseif formatted:match("^tls://") then
-				local target = formatted:match("^tls://([^/]+)")
-				if target:match(":%d+$") then
-					host, port = target:match("^([^:]+):(%d+)$")
-					port = tonumber(port)
-				else
-					host = target
-					port = 853
-				end
-			elseif formatted:match("^tcp://") or formatted:match("^udp://") then
-				local target = formatted:match("^[a-zA-Z0-9%+%-%.]+://([^/]+)")
-				if target:match(":%d+$") then
-					host, port = target:match("^([^:]+):(%d+)$")
-					port = tonumber(port)
-				else
-					host = target
-					port = 53
-				end
-			else
-				if formatted:match(":%d+$") then
-					host, port = formatted:match("^([^:]+):(%d+)$")
-					port = tonumber(port)
-				else
-					host = formatted
-					port = 53
-				end
-			end
+				port = port or default_port
 
-			-- 保存格式化后的 Xray.dns.servers 条目
-			table.insert(dns_servers, formatted)
+				if not seen_servers[formatted] then
+					table.insert(dns_servers, formatted)
+					seen_servers[formatted] = true
+				end
 
-			-- 分别收集 Host 与 Port
-			if host and port then
-				table.insert(host_list, host)
-				table.insert(port_list, port)
-				-- 保存第一个 DNS 的 host 和 port
-				-- if not first_host then --dokodemo-door 入站的 address 单个地址使用。
-				-- 	first_host = host  --dokodemo-door 入站的 address 单个地址使用。
-				--	first_port = port  --dokodemo-door 入站的 address 单个地址使用。
-				-- end
+				if not first_host then
+					first_host = host
+					first_port = port
+				end
+				if is_plain and not primary_plain_host then
+					primary_plain_host = host
+					primary_plain_port = port
+				end
 			end
 		end
 	end
 
-	-- 如果没有有效的 DNS 服务器，使用默认值
+	-- 如果没有有效的 DNS 服务器，使用 TCP 默认值（兼容仅 TCP 节点）
 	if #dns_servers == 0 then
-		table.insert(dns_servers, "8.8.4.4")
-		table.insert(host_list, "8.8.4.4")
-		table.insert(port_list, 53)
-		-- first_host = "8.8.4.4" --dokodemo-door 入站的 address 单个地址使用。
-		-- first_port = 53 --dokodemo-door 入站的 address 单个地址使用。
+		table.insert(dns_servers, "tcp://8.8.4.4:53")
 	end
 
-	-- 构建 dns 出站地址（支持逗号分隔的多个地址）
-	-- 检查所有 DNS 端口是否一致
-	--local outbound_address = "" --dokodemo-door 入站的 address 单个地址使用。
-	local all_same_port = true
-	local common_port = port_list[1]
-	for i = 2, #port_list do
-		if port_list[i] ~= common_port then
-			all_same_port = false
-			break
-		end
+	-- dokodemo-door 和 dns 出站仅接受单个有效主机与有效端口 (1-65535)
+	local dns_host = primary_plain_host or first_host or "8.8.4.4"
+	local dns_port = primary_plain_port or first_port or 53
+	if not dns_port or dns_port < 1 or dns_port > 65535 then
+		dns_port = 53
 	end
 
-	-- 根据端口一致性计算 address 与 target_port
-	local address_str = ""
-	local target_port = 0
-
-	if all_same_port then
-		-- outbound_address = table.concat(host_list, ",") --dokodemo-door 入站的 address 单个地址时使用。
-		address_str = table.concat(host_list, ",")
-		target_port = common_port
-	else
-		local combined = {}
-		for i = 1, #host_list do
-			table.insert(combined, string.format("%s:%d", host_list[i], port_list[i]))
-		end
-		-- outbound_address = table.concat(combined, ",") --dokodemo-door 入站的 address 单个地址时使用。
-		address_str = table.concat(combined, ",")
-		target_port = 0
-	end
-	
 	-- 构建 Xray.dns 配置
 	Xray.dns = {
 		queryStrategy = (dns_ipv4_only == "1") and "UseIPv4" or "UseIP",
@@ -647,19 +682,16 @@ if server.type == "v2ray" and dns_mode == "7" and os.getenv("SSR_SWITCH_PROBE") 
 		port = 5335,
 		protocol = "dokodemo-door",
 		settings = {
-			address = address_str,
-			-- address = first_host,        -- 单个地址
-			port = target_port,
-			-- port = first_port,           -- 对应端口
+			address = dns_host,
+			port = dns_port,
 			network = "tcp,udp"
 		},
 		tag = "builtin-dns-in"
 	})
-	
+
 	xray_builtin_dns = {
-		address = address_str,
-		-- address = outbound_address, --dokodemo-door 入站的 address 单个地址时使用。
-		port = target_port
+		address = dns_host,
+		port = dns_port
 	}
 end
 	-- 传入连接
@@ -719,7 +751,9 @@ end
 	-- 开启 socks 代理
 	-- 检查是否启用 socks 代理
 if proto and proto:find("tcp") and socks_port ~= "0" then
-	local auth = (socks_server.socks5_auth and socks_server.socks5_auth ~= "noauth")
+	local is_probe = (os.getenv("SSR_SWITCH_PROBE") == "1")
+	local use_auth = (not is_probe) and socks_server.socks5_auth and socks_server.socks5_auth ~= "noauth"
+	local auth = use_auth
 		and {{
 			user = socks_server.socks5_user,
 			pass = socks_server.socks5_pass
@@ -730,9 +764,9 @@ if proto and proto:find("tcp") and socks_port ~= "0" then
 		protocol = "socks",
 		port = tonumber(socks_port),
 		settings = {
-			auth = socks_server.socks5_auth or "noauth",
+			auth = use_auth and socks_server.socks5_auth or "noauth",
 			udp = true,
-			mixed = socks_server.socks5_mixed == "1" or nil,
+			mixed = (not is_probe) and socks_server.socks5_mixed == "1" or nil,
 			accounts = (xray_version_val <= 260503) and auth or nil,
 			users = (xray_version_val > 260503) and auth or nil
 		}
@@ -1004,7 +1038,7 @@ Xray.outbounds = {
 							settings = {
 								url = url,
 								stunServers = stun,
-								portMapping = (node.hysteria2_realm_upnp == "1") and { enabled = true } or nil
+								portMapping = (server.hysteria2_realm_upnp == "1") and { enabled = true } or nil
 							}
 						}
 						udp[#udp+1] = r

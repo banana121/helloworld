@@ -7,6 +7,7 @@ require "luci.dispatcher"
 require "luci.model.uci"
 local nixio = require "nixio"
 local json = require "luci.jsonc"
+local xml = require "luci.xml"
 local cbi = require "luci.cbi"
 local uci = require "luci.model.uci".cursor()
 local URL = require "url"
@@ -188,8 +189,7 @@ local function save_uploaded_clash_node(upload_name, final_path)
 	local alias
 
 	if not sid then
-		local sid_output = luci.sys.exec("uci add shadowsocksr servers 2>/dev/null")
-		sid = trim(sid_output)
+		sid = luci.util.trim(luci.sys.exec("uci add shadowsocksr servers 2>/dev/null") or "")
 	end
 	if not sid or sid == "" then
 		return nil
@@ -223,7 +223,7 @@ local function save_uploaded_clash_node(upload_name, final_path)
 		"uci set shadowsocksr.%s.alias=%s && " ..
 		"uci set shadowsocksr.%s.server=127.0.0.1 && " ..
 		"uci set shadowsocksr.%s.server_port=0 && " ..
-		"uci delete shadowsocksr.%s.clash_url 2>/dev/null; " ..
+		"(uci -q delete shadowsocksr.%s.clash_url || true) && " ..
 		"uci set shadowsocksr.%s.clash_path=%s && " ..
 		"uci set shadowsocksr.%s.clash_user_agent=%s && " ..
 		"uci set shadowsocksr.%s.switch_enable=%s && " ..
@@ -242,12 +242,13 @@ local function save_uploaded_clash_node(upload_name, final_path)
 		safe_sid, safe_upload_name
 	)
 
-	if luci.sys.call(cmd) ~= 0 then
+	if luci.sys.call(cmd .. " >/dev/null 2>&1") ~= 0 then
+		luci.sys.call("uci revert shadowsocksr >/dev/null 2>&1")
 		return nil
 	end
 
 	cleanup_old_clash_path(old_path, final_path, sid)
-	luci.sys.call(string.format("/etc/init.d/shadowsocksr clash_cache %s >/dev/null 2>&1 &", luci.util.shellquote(sid)))
+	luci.sys.call(string.format("/etc/init.d/shadowsocksr clash_cache %s >/dev/null 2>&1 &", safe_sid))
 	return sid, alias
 end
 
@@ -312,9 +313,8 @@ if has_mihomo then
 					if mv_ret == 0 and nixio.fs.access(final_path) then
 						sid, alias = save_uploaded_clash_node(upload_filename, final_path)
 						if sid then
-							local message = string.format(translate("Custom YAML imported successfully: %s"), alias or sid)
 							local redirect_url = luci.dispatcher.build_url("admin", "services", "shadowsocksr", "servers")
-							redirect_message_url = redirect_url .. "?upload_message=" .. luci.http.urlencode(message)
+							redirect_message_url = redirect_url .. "?upload_status=ok&upload_alias=" .. luci.http.urlencode(alias or sid)
 						else
 							upload_errmessage = translate("Uploaded YAML validation or preprocessing failed.")
 							if final_path and nixio.fs.access(final_path) then
@@ -338,7 +338,7 @@ if has_mihomo then
 
 			if redirect_message_url then
 				luci.http.redirect(redirect_message_url)
-				return
+				return Map("shadowsocksr")
 			end
 		end
 	end
@@ -463,11 +463,18 @@ if viewing_servers then
 	end
 end
 if upload_errmessage then
-	m.errmessage = upload_errmessage
+	m.errmessage = xml.pcdata(upload_errmessage)
 else
-	local message = luci.http.formvalue("upload_message")
-	if message and message ~= "" then
-		m.message = message
+	local upload_status = luci.http.formvalue("upload_status")
+	if upload_status == "ok" then
+		local upload_alias_val = trim(luci.http.formvalue("upload_alias") or "")
+		local safe_alias = xml.pcdata(upload_alias_val ~= "" and upload_alias_val or "Clash")
+		m.message = string.format(xml.pcdata(translate("Custom YAML imported successfully: %s")), safe_alias)
+	else
+		local message = luci.http.formvalue("upload_message")
+		if message and message ~= "" then
+			m.message = xml.pcdata(message)
+		end
 	end
 end
 
@@ -589,8 +596,11 @@ o.write = function()
 	end)
 	uci:save("shadowsocksr")
 	uci:commit("shadowsocksr")
-	for file in nixio.fs.glob("/tmp/sub_md5_*") do
-		nixio.fs.remove(file)
+	local iter = nixio.fs.glob("/tmp/sub_md5_*")
+	if iter then
+		for file in iter do
+			nixio.fs.remove(file)
+		end
 	end
 	luci.http.redirect(luci.dispatcher.build_url("admin", "services", "shadowsocksr", "delete"))
 	return
@@ -628,26 +638,20 @@ if has_mihomo then
 
 	o = s:option(Flag, "enable_fake_ip", string.format("<b><span style='color:red;'>%s</span></b>", translate("Enable Fake-IP Mode")))
 	o.default = "0"
-	o.rmempty = true
+	o.rmempty = false
 	o:depends("enable_mihomo", "1")
-	o.description = translate(
+	local control_url = luci.dispatcher.build_url("admin", "services", "shadowsocksr", "control")
+	o.description =
 		"<ul>" ..
 		"<li>" .. translate("Enable Fake-IP mode; disable to use redir-host mode.") .. "</li>" ..
 		"<li>" .. translate("Enable Fake-IP mode for better performance.") .. "</li>" ..
 		"<li>" .. translate("If disabled, Redir-Host mode will be used which returns real IP addresses.") .. "</li>" ..
 		"<li>" .. translate("Tips: Fake-IP Filter and Fallback Lists:") .. " " ..
-		"<span id='fake_ip_filter_control_link'></span>" ..
-		"<script type='text/javascript'>" ..
-			"(function() {" ..
-				"var url = '" .. luci.dispatcher.build_url("admin", "services", "shadowsocksr", "control") .. "?tab=fake_ip_filter#fake_ip_filter';" ..
-				"var linkText = '<font style=\"color:green\"><b>" .. translate("Click here to manage") .. "</b></font>';" ..
-				"var elem = document.getElementById('fake_ip_filter_control_link');" ..
-				"if (elem) elem.innerHTML = '<a href=\"' + url + '\">' + linkText + '</a>';" ..
-			"})();" ..
-		"</script>" ..
+		string.format('<a href="%s" style="color:green;font-weight:bold;">%s</a>',
+			xml.pcdata(control_url),
+			xml.pcdata(translate("Click here to manage"))) ..
 		"</li>" ..
 		"</ul>"
-	)
 
 	o = s:option(Flag, "sub_convert", translate("Subscribe Convert Online"))
 	o.description = translate("Convert subscriptions to Clash/Mihomo YAML with a subscription template URL.")
