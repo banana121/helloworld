@@ -1349,6 +1349,7 @@ start_dns() {
 	local chinadns_ng_ip
 	local chinadns_ng_port
 	local chinadns_ng_tls_port
+	local chinadns_ng_no_ipv6
 	local i
 
 	ssrplus_dns="$(uci_get_by_type global pdnsd_enable 0)"
@@ -1363,6 +1364,10 @@ start_dns() {
 		dnsserver="$(uci_get_by_type global chinadns_ng_tunnel_forward 8.8.4.4:53)"
 	fi
 	run_mode="$(normalize_run_mode)"
+	# Only drop AAAA in chinadns-ng when the IPv6 proxy is off and the user
+	# asked for AAAA filtering; get_filter_aaaa returns 0 with ipv6_support=1.
+	chinadns_ng_no_ipv6=""
+	[ "$(get_filter_aaaa)" = "1" ] && chinadns_ng_no_ipv6="-N"
 
 	if [ "$ssrplus_dns" = "4" ] && ! is_finded "mosdns"; then
 		ssrplus_dns="$(force_dns2tcp_fallback "当前 DNS 模式 MosDNS 不可用")" || return 1
@@ -1446,8 +1451,9 @@ start_dns() {
 			# $dnsserver holds a list of "-t <server>" arguments built above, so it
 			# has to stay unquoted and word-split into separate arguments
 			# shellcheck disable=SC2086
-			ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -b 127.0.0.1 -l "$dns_port" -p 3 -d gfw $dnsserver -N --filter-qtype 64,65 -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
-			ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -b 127.0.0.1 -l "$tmp_dns_port" -p 3 -d gfw $dnsserver -N --filter-qtype 64,65 -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
+			ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -b 127.0.0.1 -l "$dns_port" -p 3 -d gfw $dnsserver $chinadns_ng_no_ipv6 --filter-qtype 64,65 -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
+			# shellcheck disable=SC2086
+			ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -b 127.0.0.1 -l "$tmp_dns_port" -p 3 -d gfw $dnsserver $chinadns_ng_no_ipv6 --filter-qtype 64,65 -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
 			echolog "ChinaDNS-NG query and cache Started!"
 			pdnsd_enable_flag=6
 			;;
@@ -1481,10 +1487,13 @@ start_dns() {
 				done
 				unset IFS
 
+				# With AAAA allowed, chinadns-ng tests AAAA answers against the
+				# china6 set created by ipv6_ipt.sh / ipv6-nft.sh.
+				# shellcheck disable=SC2086
 				if [ "$USE_TABLES" = "iptables" ]; then
-					ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -l "$china_dns_port" -4 china -p 3 $filtered_chinadns -t "127.0.0.1#$dns_port" -N -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
+					ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -l "$china_dns_port" -4 china ${chinadns_ng_no_ipv6:--6 china6} -p 3 $filtered_chinadns -t "127.0.0.1#$dns_port" -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
 				elif [ "$USE_TABLES" = "nftables" ]; then
-					ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -l "$china_dns_port" -4 inet@ss_spec@china -p 3 $filtered_chinadns -t "127.0.0.1#$dns_port" -N -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
+					ln_start_bin "$(first_type chinadns-ng)" chinadns-ng -l "$china_dns_port" -4 inet@ss_spec@china ${chinadns_ng_no_ipv6:--6 inet@ss_spec@china6} -p 3 $filtered_chinadns -t "127.0.0.1#$dns_port" -f -r --cache 4096 --cache-stale 86400 --cache-refresh 20 --verdict-cache 4096
 				fi
 
 				cat <<-EOF >> "$TMP_DNSMASQ_PATH/chinadns_fixed_server.conf"
