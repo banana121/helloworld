@@ -7,7 +7,8 @@ require "luci.dispatcher"
 require "luci.model.uci"
 local nixio = require "nixio"
 local json = require "luci.jsonc"
-local xml = require "luci.xml"
+local ok_xml, xml = pcall(require, "luci.xml")
+local pcdata = (ok_xml and xml and xml.pcdata) or luci.util.pcdata
 local cbi = require "luci.cbi"
 local uci = require "luci.model.uci".cursor()
 local URL = require "url"
@@ -34,40 +35,51 @@ end
 local function apply_redirect(m)
 	local tmp_uci_file = "/tmp/shadowsocksr_redirect"
 	if m.redirect and m.redirect ~= "" then
+		-- 如果存在临时文件，读取 URL 并通过 luci.http.redirect 跳转
 		if nixio.fs.access(tmp_uci_file) then
 			local content = nixio.fs.readfile(tmp_uci_file) or ""
 			local redirect_url = content:match("option%s+url%s+['\"]([^'\"]+)['\"]")
 			if redirect_url and redirect_url ~= "" then
+				-- 使用 nixio 安全删除文件，替代外部 Shell 命令
 				nixio.fs.remove(tmp_uci_file)
+				-- JS 版 LuCI 依赖 luci.http.redirect 向前端重定向
 				luci.http.redirect(redirect_url)
 				return
 			end
 		end
+		-- 挂载保存回调
 		local old_on_after_save = m.on_after_save
 		m.on_after_save = function(self)
 			if old_on_after_save then old_on_after_save(self) end
 			local target = self.redirect
 			if target and target ~= "" then
+				-- 使用标准的 nixio.fs 写入文件，保持格式一致
 				local content = string.format("config redirect\n\toption url '%s'\n", target)
 				nixio.fs.writefile(tmp_uci_file, content)
 			end
 		end
 	else
+		-- 不满足重定向条件时清理文件
 		if nixio.fs.access(tmp_uci_file) then
 			nixio.fs.remove(tmp_uci_file)
 		end
 	end
 end
 
-local function set_apply_on_parse(m)
+local function set_apply_on_parse(m, cb)
 	if not m then return end
-	-- is_js_luci 保护
 	if is_js_luci and is_js_luci() then
 		apply_redirect(m)
 		local old_on_after_save = m.on_after_save
 		m.on_after_save = function(self)
 			if old_on_after_save then old_on_after_save(self) end
-			-- m:set("@global[0]", "timestamp", os.time())
+			if type(cb) == "function" then cb(self) end
+		end
+	elseif type(cb) == "function" then
+		local old_on_after_save = m.on_after_save
+		m.on_after_save = function(self)
+			if old_on_after_save then old_on_after_save(self) end
+			cb(self)
 		end
 	end
 end
@@ -175,9 +187,11 @@ local function save_uploaded_clash_node(upload_name, final_path)
 	local sid = find_uploaded_clash_section(upload_name, final_path)
 	local old_path
 	local alias
+	local new_section = false
 
 	if not sid then
-		sid = luci.util.trim(luci.sys.exec("uci add shadowsocksr servers 2>/dev/null") or "")
+		sid = trim(luci.sys.exec("uci add shadowsocksr servers 2>/dev/null") or "")
+		new_section = true
 	end
 	if not sid or sid == "" then
 		return nil
@@ -206,7 +220,17 @@ local function save_uploaded_clash_node(upload_name, final_path)
 	local safe_switch_enable = luci.util.shellquote(switch_enable)
 	local safe_user_agent = luci.util.shellquote(clash_user_agent)
 
-	local cmd = string.format(
+	-- 新建节点时，将匿名 section 重命名为 cfgxxxxxx。
+	local rename_cmd = ""
+	if new_section then
+		rename_cmd = string.format(
+			"uci rename shadowsocksr.%s=%s && ",
+			safe_sid,
+			safe_sid
+		)
+	end
+
+	local cmd = rename_cmd .. string.format(
 		"uci set shadowsocksr.%s.type=clash && " ..
 		"uci set shadowsocksr.%s.alias=%s && " ..
 		"uci set shadowsocksr.%s.server=127.0.0.1 && " ..
@@ -231,7 +255,7 @@ local function save_uploaded_clash_node(upload_name, final_path)
 	)
 
 	if luci.sys.call(cmd .. " >/dev/null 2>&1") ~= 0 then
-		luci.sys.call("uci revert shadowsocksr >/dev/null 2>&1")
+		luci.sys.call("uci -q revert shadowsocksr." .. safe_sid .. " >/dev/null 2>&1")
 		return nil
 	end
 
@@ -297,6 +321,7 @@ if has_mihomo then
 					upload_errmessage = translate("Uploaded YAML validation or preprocessing failed.")
 				else
 					final_path = string.format("%s/%s.yaml", CLASH_YAML_DIR, hash)
+					local target_existed = nixio.fs.access(final_path)
 					local mv_ret = luci.sys.call(string.format("mv -f %s %s", luci.util.shellquote(tmp_output), luci.util.shellquote(final_path)))
 					if mv_ret == 0 and nixio.fs.access(final_path) then
 						sid, alias = save_uploaded_clash_node(upload_filename, final_path)
@@ -305,7 +330,7 @@ if has_mihomo then
 							redirect_message_url = redirect_url .. "?upload_status=ok&upload_alias=" .. luci.http.urlencode(alias or sid)
 						else
 							upload_errmessage = translate("Uploaded YAML validation or preprocessing failed.")
-							if final_path and nixio.fs.access(final_path) then
+							if final_path and not target_existed and nixio.fs.access(final_path) and not clash_path_in_use(final_path) then
 								nixio.fs.remove(final_path)
 							end
 						end
@@ -451,18 +476,13 @@ if viewing_servers then
 	end
 end
 if upload_errmessage then
-	m.errmessage = xml.pcdata(upload_errmessage)
+	m.errmessage = pcdata(upload_errmessage)
 else
 	local upload_status = luci.http.formvalue("upload_status")
 	if upload_status == "ok" then
 		local upload_alias_val = trim(luci.http.formvalue("upload_alias") or "")
-		local safe_alias = xml.pcdata(upload_alias_val ~= "" and upload_alias_val or "Clash")
-		m.message = string.format(xml.pcdata(translate("Custom YAML imported successfully: %s")), safe_alias)
-	else
-		local message = luci.http.formvalue("upload_message")
-		if message and message ~= "" then
-			m.message = xml.pcdata(message)
-		end
+		local safe_alias = pcdata(upload_alias_val ~= "" and upload_alias_val or "Clash")
+		m.message = string.format(pcdata(translate("Custom YAML imported successfully: %s")), safe_alias)
 	end
 end
 
@@ -575,15 +595,27 @@ o = s:option(Button, "delete", translate("Delete All Subscribe Servers"))
 o.inputstyle = "reset"
 o.description = string.format(translate("Server Count") .. ": %d", server_count)
 o.write = function()
-	uci:delete_all("shadowsocksr", "servers", function(s)
+	-- 删除订阅节点对应的所有配置文件
+	uci:foreach("shadowsocksr", "servers", function(s)
 		if s.hashkey or s.isSubscribe then
-			return true
-		else
-			return false
+			local sid = s[".name"]
+			if type(sid) == "string" and sid:match("^cfg%x+$") then
+				local iter = nixio.fs.glob("/etc/ssrplus/clash/" .. sid .. ".*")
+				if iter then
+					for file in iter do
+						nixio.fs.remove(file)
+					end
+				end
+			end
 		end
+	end)
+	-- 删除所有订阅服务器节点
+	uci:delete_all("shadowsocksr", "servers", function(s)
+		return s.hashkey or s.isSubscribe
 	end)
 	uci:save("shadowsocksr")
 	uci:commit("shadowsocksr")
+	-- 删除订阅 MD5 临时文件
 	local iter = nixio.fs.glob("/tmp/sub_md5_*")
 	if iter then
 		for file in iter do
@@ -628,7 +660,7 @@ if has_mihomo then
 	o.default = "0"
 	o.rmempty = false
 	o:depends("enable_mihomo", "1")
-	local control_url = luci.dispatcher.build_url("admin", "services", "shadowsocksr", "control") .. "?tab=fake_ip_filter"
+	local control_url = luci.dispatcher.build_url("admin", "services", "shadowsocksr", "control").. "?tab=fake_ip_filter"
 	o.description =
 		"<ul>" ..
 		"<li>" .. translate("Enable Fake-IP mode; disable to use redir-host mode.") .. "</li>" ..
@@ -636,8 +668,8 @@ if has_mihomo then
 		"<li>" .. translate("If disabled, Redir-Host mode will be used which returns real IP addresses.") .. "</li>" ..
 		"<li>" .. translate("Tips: Fake-IP Filter and Fallback Lists:") .. " " ..
 		string.format('<a href="%s" style="color:green;font-weight:bold;">%s</a>',
-			xml.pcdata(control_url),
-			xml.pcdata(translate("Click here to manage"))) ..
+			pcdata(control_url),
+			pcdata(translate("Click here to manage"))) ..
 		"</li>" ..
 		"</ul>"
 
@@ -835,7 +867,7 @@ m.commit_handler = function(self)
 	end
 
 	for _, config in ipairs(self.parsechain or {}) do
-		self.uci:commit(config)
+		luci.sys.call("uci commit " .. luci.util.shellquote(config) .. " >/dev/null 2>&1")
 	end
 	self.ssr_subscribe_autostart = true
 end

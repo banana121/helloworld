@@ -375,7 +375,8 @@ local autostart = self.map and self.map.ssr_subscribe_autostart
 		})();
 	//]]></script>
 
-	<input class="btn cbi-button cbi-button-apply" type="submit"<%= attr("name", cbid) .. attr("id", cbid) .. attr("value", self.inputtitle or self.title)%> />
+	<input class="btn cbi-button cbi-button-apply" type="submit"
+		<%= attr("name", cbid) .. attr("id", cbid) .. attr("value", self.inputtitle or self.title)%> />
 
 	<div id="ssr-subscribe-modal-mask"></div>
 	<div id="ssr-subscribe-modal" role="dialog" aria-modal="true" aria-labelledby="ssr-subscribe-modal-title">

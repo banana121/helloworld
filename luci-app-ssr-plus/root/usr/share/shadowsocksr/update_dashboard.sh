@@ -1,12 +1,12 @@
 #!/bin/sh
 # ============================================================
 # update_dashboard.sh
-# SSR Plus+ 专用
+# SSR Plus+ Dashboard updater
 # ============================================================
 
 . /lib/functions.sh
 
-# ---------- 最小日志 ----------
+# ---------- 日志 ----------
 LOG_OUT() {
 	local msg="$1"
 	logger -t "shadowsocksr-dashboard" "$msg" 2>/dev/null
@@ -125,11 +125,11 @@ SAVE_ETAG_TO_CACHE() {
 	url="\"${raw_url}\""
 	etag="\"${clean_etag}\""
 	path="\"${raw_path}\""
-	now="\"$(date '+%Y-%m-%d %H:%M:%S')\""
+	now="\"$(date '+%Y-%m-%d %H:%M:%S' | tr -d '\r\n')\""
 	path_hash="$(get_path_hash "$raw_path")"
 
-	mkdir -p "$(dirname "$ETAG_CACHE")"
-	[ -f "$ETAG_CACHE" ] || echo "# ETag Cache File" > "$ETAG_CACHE"
+	mkdir -p "$(dirname "$ETAG_CACHE")" || return 1
+	[ -f "$ETAG_CACHE" ] || echo "# ETag Cache File" > "$ETAG_CACHE" || return 1
 
 	if grep -q "^\[$path_hash\]" "$ETAG_CACHE" 2>/dev/null; then
 		temp_file="${ETAG_CACHE}.tmp.$$"
@@ -150,7 +150,10 @@ SAVE_ETAG_TO_CACHE() {
 			found && /^time=/ { print "time=" new_time; next }
 			{ print }
 		' "$ETAG_CACHE" > "$temp_file" && mv -f "$temp_file" "$ETAG_CACHE"
+
+		local result=$?
 		rm -f "$temp_file"
+		return "$result"
 	else
 		cat >> "$ETAG_CACHE" << EOF
 
@@ -160,6 +163,7 @@ path=$path
 etag=$etag
 time=$now
 EOF
+		return $?
 	fi
 }
 
@@ -175,7 +179,7 @@ validate_archive_entries() {
 		[ -n "$entry" ] || continue
 		count=$((count + 1))
 		case "$entry" in
-			/*|..|../*|*/..|*/../*)
+			/*|*\\*|..|../*|*/..|*/../*)
 				return 1
 				;;
 		esac
@@ -243,7 +247,7 @@ validate_dashboard_dir() {
 		ref="${ref#/}"
 
 		case "$ref" in
-			""|..|../*|*/..|*/../*) return 1 ;;
+			""|*\\*|..|../*|*/..|*/../*) return 1 ;;
 		esac
 
 		case "$ref" in
@@ -268,6 +272,7 @@ DOWNLOAD_FAILURE_OUTPUT() {
 	local exit_code="$1"
 	local http_code="$2"
 	local output="$3"
+
 	if [ -n "$output" ]; then
 		printf '%s' "$output"
 	elif [ -n "$http_code" ] && [ "$http_code" != "000" ]; then
@@ -311,7 +316,7 @@ DOWNLOAD_FILE_CURL() {
 
 	if [ -n "$ETAG_HEADER" ]; then
 		CURL_OUTPUT="$(curl -w "\n%{http_code}" -SsL \
-			--connect-timeout 10 --max-time 60 \
+			--connect-timeout 10 --max-time 45 \
 			--retry 1 \
 			-D "$HEADER_TMP" \
 			-H "User-Agent: ${DOWNLOAD_UA}" \
@@ -319,7 +324,7 @@ DOWNLOAD_FILE_CURL() {
 			"$DOWNLOAD_URL" -o "$DOWNLOAD_TMP" 2>&1)"
 	else
 		CURL_OUTPUT="$(curl -w "\n%{http_code}" -SsL \
-			--connect-timeout 10 --max-time 60 \
+			--connect-timeout 10 --max-time 45 \
 			--retry 1 \
 			-D "$HEADER_TMP" \
 			-H "User-Agent: ${DOWNLOAD_UA}" \
@@ -328,13 +333,13 @@ DOWNLOAD_FILE_CURL() {
 	EXIT_CODE=$?
 	HTTP_CODE="$(printf '%s\n' "$CURL_OUTPUT" | tail -n 1)"
 
-	# ---- 304：远端未修改 ----
+	# 304：远端文件未修改。
 	if [ "$EXIT_CODE" -eq 0 ] && [ "$HTTP_CODE" = "304" ] && validate_dashboard_dir "$FILE_PATH"; then
 		rm -f "$HEADER_TMP" "$DOWNLOAD_TMP"
 		return 2
 	fi
 
-	# ---- 失败 ----
+	# 下载失败。
 	if [ "$EXIT_CODE" -ne 0 ] || [ "$HTTP_CODE" != "200" ]; then
 		OUTPUT="$(printf '%s\n' "$CURL_OUTPUT" | sed '$d' | grep -a 'curl:' | tail -n 1)"
 		OUTPUT="$(DOWNLOAD_FAILURE_OUTPUT "$EXIT_CODE" "$HTTP_CODE" "$OUTPUT")"
@@ -343,13 +348,14 @@ DOWNLOAD_FILE_CURL() {
 		return 1
 	fi
 
-	# ---- 200：保存新文件并记录 ETag（待安装成功后再落盘） ----
+	# 保存下载文件。
 	if ! mv -f "$DOWNLOAD_TMP" "$DOWNLOAD_PATH"; then
 		LOG_OUT "【${DOWNLOAD_PATH}】Download Failed:【Unable to save download file】"
 		rm -f "$HEADER_TMP" "$DOWNLOAD_TMP"
 		return 1
 	fi
 
+	# 提取响应 ETag。
 	local RAW_ETAG
 	RAW_ETAG="$(grep -i '^etag:' "$HEADER_TMP" 2>/dev/null | tail -n 1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r\n')"
 	DOWNLOADED_ETAG="$(normalize_etag "$RAW_ETAG")"
@@ -359,30 +365,97 @@ DOWNLOAD_FILE_CURL() {
 }
 
 # ---------- 锁与临时目录 ----------
-LOCK_FILE="/tmp/lock/shadowsocksr_dashboard.lock"
+LOCK_DIR="/tmp/lock"
+LOCK_FILE="${LOCK_DIR}/shadowsocksr_dashboard.lock"
 TMP_DIR=""
 NEW_FILE_DIR=""
 OLD_FILE_DIR=""
+TARGET_FILE_DIR=""
+LOCK_FD_OPEN=0
+LOCK_ACQUIRED=0
 
 set_lock() {
-	mkdir -p /tmp/lock
-	exec 871>"$LOCK_FILE" 2>/dev/null
-	flock -x 871 2>/dev/null
+	if [ "${LOCK_ACQUIRED:-0}" -eq 1 ] && [ "${LOCK_FD_OPEN:-0}" -eq 1 ]; then
+		return 0
+	fi
+	LOCK_ACQUIRED=0
+
+	mkdir -p "$LOCK_DIR" || {
+		LOG_WARN "Failed to create dashboard lock directory"
+		return 1
+	}
+
+	# 使用追加方式打开锁文件，避免截断文件内容或变更 inode。
+	exec 9>>"$LOCK_FILE" 2>/dev/null || {
+		LOG_WARN "Failed to open dashboard lock file"
+		return 1
+	}
+	LOCK_FD_OPEN=1
+
+	local waited=0
+	while ! flock -x -n 9 2>/dev/null; do
+		if [ "$waited" -ge 5 ]; then
+			LOG_WARN "Failed to acquire dashboard lock"
+			exec 9>&- 2>/dev/null
+			LOCK_FD_OPEN=0
+			LOCK_ACQUIRED=0
+			return 1
+		fi
+		sleep 1
+		waited=$((waited + 1))
+	done
+
+	LOCK_ACQUIRED=1
+	return 0
 }
 
 del_lock() {
-	flock -u 871 2>/dev/null
+	if [ "${LOCK_ACQUIRED:-0}" -eq 1 ]; then
+		flock -u 9 2>/dev/null
+		LOCK_ACQUIRED=0
+	fi
+
+	if [ "${LOCK_FD_OPEN:-0}" -eq 1 ]; then
+		exec 9>&- 2>/dev/null
+		LOCK_FD_OPEN=0
+	fi
+
+	return 0
 }
 
+# ---------- 清理与恢复 ----------
 cleanup_dashboard_tmp() {
+	# 如果目标目录不存在，而旧目录仍然存在，
+	# 说明更新可能在替换过程中被中断。
+	# 优先恢复旧面板，避免清理时误删原有面板。
+	if [ -n "${TARGET_FILE_DIR:-}" ] && [ -n "${OLD_FILE_DIR:-}" ] && [ ! -e "$TARGET_FILE_DIR" ] &&
+		[ ! -L "$TARGET_FILE_DIR" ] && [ -d "$OLD_FILE_DIR" ]; then
+		if ! mv "$OLD_FILE_DIR" "$TARGET_FILE_DIR" >/dev/null 2>&1; then
+			LOG_WARN "Failed to restore old dashboard directory: $OLD_FILE_DIR"
+		fi
+	fi
+
+	# 清理普通临时目录。
 	[ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR" >/dev/null 2>&1
 	[ -n "$NEW_FILE_DIR" ] && rm -rf "$NEW_FILE_DIR" >/dev/null 2>&1
-	[ -n "$OLD_FILE_DIR" ] && rm -rf "$OLD_FILE_DIR" >/dev/null 2>&1
+
+	# 只有目标目录存在时才允许删除 OLD_FILE_DIR。
+	# 如果恢复失败且目标目录仍然缺失，必须保留旧目录。
+	if [ -n "${OLD_FILE_DIR:-}" ] && [ -d "$OLD_FILE_DIR" ]; then
+		if [ -n "${TARGET_FILE_DIR:-}" ] &&
+			{ [ -e "$TARGET_FILE_DIR" ] || [ -L "$TARGET_FILE_DIR" ]; }; then
+			rm -rf "$OLD_FILE_DIR" >/dev/null 2>&1
+		else
+			LOG_WARN "Preserving old dashboard directory because restore failed: $OLD_FILE_DIR"
+		fi
+	fi
 }
 
 restore_old_dashboard() {
 	rm -rf "$TARGET_FILE_DIR" >/dev/null 2>&1
-	[ -d "$OLD_FILE_DIR" ] && mv "$OLD_FILE_DIR" "$TARGET_FILE_DIR" >/dev/null 2>&1
+	if [ -d "$OLD_FILE_DIR" ]; then
+		mv "$OLD_FILE_DIR" "$TARGET_FILE_DIR" >/dev/null 2>&1
+	fi
 }
 
 log_unzip_error() {
@@ -391,20 +464,30 @@ log_unzip_error() {
 }
 
 # ---------- 主流程 ----------
-set_lock
 
-TMP_DIR="$(mktemp -d /tmp/ssr-dash.XXXXXX)"
-if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ]; then
-	LOG_OUT "Control Panel【$DASH_NAME - $DASH_TYPE】Failed to create temp directory!"
-	del_lock
+# 获取共享排他锁。
+if ! set_lock; then
+	LOG_WARN "Control Panel【$DASH_NAME - $DASH_TYPE】Unable to acquire update lock!"
 	exit 1
 fi
 
-trap 'cleanup_dashboard_tmp; del_lock' EXIT INT TERM
+# 获取锁后立即安装 EXIT 清理钩子。
+trap 'cleanup_dashboard_tmp; del_lock' EXIT
+
+# 信号处理统一交由 EXIT trap 清理。
+trap 'exit 1' HUP INT TERM
+
+# 创建临时目录。
+TMP_DIR="$(mktemp -d /tmp/ssr-dash.XXXXXX)"
+if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ]; then
+	LOG_OUT "Control Panel【$DASH_NAME - $DASH_TYPE】Failed to create temp directory!"
+	exit 1
+fi
 
 DASH_FILE_DIR="${TMP_DIR}/dash.zip"
 DASH_FILE_TMP="${TMP_DIR}/dash"
 
+# ---------- 面板下载配置 ----------
 if [ "$DASH_NAME" = "Dashboard" ]; then
 	UNPACK_FILE_DIR="/usr/share/shadowsocksr/ui/dashboard/"
 	if [ "$DASH_TYPE" = "Official" ]; then
@@ -439,15 +522,18 @@ NEW_FILE_DIR="${TARGET_PARENT_DIR}/.shadowsocksr_dashboard_new.$$"
 OLD_FILE_DIR="${TARGET_PARENT_DIR}/.shadowsocksr_dashboard_old.$$"
 
 EFFECTIVE_URL="$(mirror_wrap_url "$DOWNLOAD_PATH")"
+# ---------- 下载 ----------
 DOWNLOAD_FILE_CURL "$EFFECTIVE_URL" "$DASH_FILE_DIR" "$TARGET_FILE_DIR" "$DOWNLOAD_PATH"
 DOWNLOAD_RESULT=$?
 
+# 镜像失败时回退到直连。
 if [ "$DOWNLOAD_RESULT" -eq 1 ] && [ "$EFFECTIVE_URL" != "$DOWNLOAD_PATH" ]; then
 	LOG_WARN "Mirror download failed, falling back to direct URL"
 	DOWNLOAD_FILE_CURL "$DOWNLOAD_PATH" "$DASH_FILE_DIR" "$TARGET_FILE_DIR" "$DOWNLOAD_PATH"
 	DOWNLOAD_RESULT=$?
 fi
 
+# ---------- 安装 ----------
 if [ "$DOWNLOAD_RESULT" -eq 0 ] && [ -s "$DASH_FILE_DIR" ]; then
 	if validate_zip_archive "$DASH_FILE_DIR"; then
 		rm -rf "$DASH_FILE_TMP" "$NEW_FILE_DIR" "$OLD_FILE_DIR" >/dev/null 2>&1
@@ -458,12 +544,17 @@ if [ "$DOWNLOAD_RESULT" -eq 0 ] && [ -s "$DASH_FILE_DIR" ]; then
 			validate_dashboard_dir "$NEW_FILE_DIR" || log_unzip_error
 
 			mkdir -p "$TARGET_PARENT_DIR" >/dev/null 2>&1 || log_unzip_error
+			# 先将原面板移动到 OLD_FILE_DIR。
 			if [ -d "$TARGET_FILE_DIR" ]; then
 				mv "$TARGET_FILE_DIR" "$OLD_FILE_DIR" >/dev/null 2>&1 || log_unzip_error
 			fi
+			# 再将新面板移动到目标目录。
 			if mv "$NEW_FILE_DIR" "$TARGET_FILE_DIR" >/dev/null 2>&1 && validate_dashboard_dir "$TARGET_FILE_DIR"; then
+				# ETag 缓存失败不影响已经完成的面板安装。
 				if [ -n "$DOWNLOADED_ETAG" ]; then
-					SAVE_ETAG_TO_CACHE "$DOWNLOAD_PATH" "$DOWNLOADED_ETAG" "$TARGET_FILE_DIR"
+					if ! SAVE_ETAG_TO_CACHE "$DOWNLOAD_PATH" "$DOWNLOADED_ETAG" "$TARGET_FILE_DIR"; then
+						LOG_WARN "Control Panel【$DASH_NAME - $DASH_TYPE】Failed to save ETag cache!"
+					fi
 				fi
 				LOG_OUT "Control Panel【$DASH_NAME - $DASH_TYPE】Download Successful!"
 				exit 0
@@ -478,6 +569,7 @@ if [ "$DOWNLOAD_RESULT" -eq 0 ] && [ -s "$DASH_FILE_DIR" ]; then
 		log_unzip_error
 	fi
 elif [ "$DOWNLOAD_RESULT" -eq 2 ]; then
+	# 304：已有面板无需更新。
 	if validate_dashboard_dir "$TARGET_FILE_DIR"; then
 		LOG_OUT "Control Panel【$DASH_NAME - $DASH_TYPE】Download Successful!"
 		exit 0

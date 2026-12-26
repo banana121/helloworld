@@ -440,22 +440,42 @@
 	var dashboardErrorMap = {
 		'Cannot delete the last remaining dashboard': '<%:Cannot delete the last remaining dashboard%>',
 		'invalid_param': '<%:Invalid parameter%>',
+		'method_not_allowed': '<%:Only POST requests are allowed.%>',
 		'invalid_panel': '<%:Invalid panel%>',
 		'panel_not_installed': '<%:Panel is not installed%>',
-		'commit_failed': '<%:Failed to save settings%>',
+		'commit_failed': '<%:Failed to save settings. Dashboard directory has been restored.%>',
 		'request_timeout': '<%:Request timed out%>',
-		'network_error': '<%:Network error%>'
+		'network_error': '<%:Network error%>',
+		'busy': '<%:Another dashboard operation is in progress. Please try again.%>',
+		'lock_directory_failed': '<%:Failed to create dashboard lock directory.%>',
+		'lock_start_failed': '<%:Failed to start dashboard lock process.%>',
+		'temporary_path_failed': '<%:Failed to generate temporary directory.%>',
+		'rename_failed': '<%:Failed to move dashboard directory.%>',
+		'commit_failed_restore_failed': '<%:Failed to save settings and restore dashboard directory.%>',
+		'internal_error': '<%:An internal error occurred while deleting the dashboard.%>',
+		'cleanup_failed': '<%:Dashboard was deleted, but temporary files could not be cleaned up.%>'
 	};
 
-	function setDashboardMessage(text, isError) {
+	function setDashboardMessage(text, isError, messageType) {
 		var el = document.getElementById('dashboard-action');
 		if (!el) return;
 		el.innerHTML = '';
 		if (!text) return;
 		var span = document.createElement('span');
-		span.style.color = isError ? 'red' : 'green';
+		if (messageType === 'warning') {
+			span.style.color = '#d48806';
+		} else {
+			span.style.color = isError ? 'red' : 'green';
+		}
 		span.textContent = dashboardErrorMap[text] || text;
 		el.appendChild(span);
+	}
+
+	function dashboardSaveError(error, fallback) {
+		if (error === 'commit_failed') {
+			return '<%:Failed to save settings%>';
+		}
+		return error || fallback;
 	}
 
 	function makeDashboardBtn(label, className, onClick) {
@@ -495,7 +515,10 @@
 					btn.value = originalLabel || (isUpdate ? '<%:Update Failed%>' : '<%:Switch Failed%>');
 					btn.disabled = false;
 				}
-				setDashboardMessage((status && status.error) || err || (isUpdate ? '<%:Update Failed%>' : '<%:Switch Failed%>'), true);
+				setDashboardMessage(
+					dashboardSaveError((status && status.error) || err, isUpdate ? '<%:Update Failed%>' : '<%:Switch Failed%>'),
+					true
+				);
 				return;
 			}
 			var code = Number(status.download_state);
@@ -510,7 +533,7 @@
 					btn.value = failMsg;
 					btn.disabled = false;
 				}
-				setDashboardMessage(status.error || failMsg, true);
+				setDashboardMessage(dashboardSaveError(status.error, failMsg), true);
 			}
 		}, 'POST');
 		return false;
@@ -534,6 +557,30 @@
 				setDashboardMessage(msg, true);
 				return;
 			}
+			// 删除成功，但临时文件清理失败时显示警告。
+			if (status.cleanup_ok === false) {
+				var notificationShown = false;
+				try {
+					if (
+						typeof ui !== 'undefined' &&
+						typeof ui.addNotification === 'function' &&
+						typeof E === 'function'
+					) {
+						ui.addNotification(
+							null,
+							E('p', {}, dashboardErrorMap.cleanup_failed),
+							'warning'
+						);
+						notificationShown = true;
+					}
+				} catch (e) {
+					// 通知失败不能影响删除成功后的面板刷新。
+				}
+				// LuCI 通知不可用时，使用页面内消息作为兜底。
+				if (!notificationShown) {
+					setDashboardMessage('cleanup_failed', false, 'warning');
+				}
+			}
 			initDashboardPanels();
 		}, 'POST');
 		return false;
@@ -552,7 +599,7 @@
 					btn.value = originalLabel;
 					btn.disabled = false;
 				}
-				var msg = (status && status.error) || err || '<%:Failed to save settings%>';
+				var msg = dashboardSaveError((status && status.error) || err, '<%:Failed to save settings%>');
 				setDashboardMessage(msg, true);
 				return;
 			}

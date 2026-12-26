@@ -9,29 +9,69 @@
 (function() {
 	"use strict";
 
+	function cleanTabUrl() {
+		if (!window.history || typeof window.history.replaceState !== "function")
+			return;
+
+		var search = location.search;
+		if (search) {
+			if (typeof URLSearchParams === "function") {
+				var params = new URLSearchParams(search);
+				params.delete("tab");
+				var qs = params.toString();
+				search = qs ? "?" + qs : "";
+			} else {
+				search = search
+					.replace(/([?&])tab=[^&]*(&|$)/, function(_, p1, p2) {
+						return p2 ? p1 : "";
+					})
+					.replace(/^\?$/, "");
+			}
+		}
+
+		window.history.replaceState(null, "", location.pathname + search);
+	}
+
 	function activate() {
 		var m = location.search.match(/(?:^|[?&])tab=([^&]*)/);
 		var name = m && m[1] ? m[1].replace(/\+/g, " ") : location.hash.slice(1);
 
 		if (!name) return true;
-		try { name = decodeURIComponent(name); } catch (e) { return false; }
 
-		var root = document.querySelector('[data-page="admin-services-shadowsocksr-control"]');
-		if (!root) return false;
-
-		var tabs = root.querySelectorAll(".cbi-tabmenu li[data-tab]");
-		for (var i = 0; i < tabs.length; i++) {
-			var tab = tabs[i];
-			if (tab.getAttribute("data-tab") !== name) continue;
-
-			if (!tab.classList.contains("cbi-tab")) {
-				var link = tab.querySelector("a");
-				if (!link) return false;
-				link.click();
-			}
-			return tab.classList.contains("cbi-tab");
+		try {
+			name = decodeURIComponent(name);
+		} catch (e) {
+			return false;
 		}
-		return false;
+
+		var page = document.querySelector('[data-page="admin-services-shadowsocksr-control"]');
+		if (!page) return false;
+
+		var tabs = page.querySelectorAll(".cbi-tabmenu li[data-tab]");
+		if (!tabs.length) return false;
+
+		var target = null;
+		for (var i = 0; i < tabs.length; i++) {
+			if (tabs[i].getAttribute("data-tab") === name) {
+				target = tabs[i];
+				break;
+			}
+		}
+
+		if (!target) return false;
+
+		if (!target.classList.contains("cbi-tab")) {
+			var link = target.querySelector("a");
+			if (!link) return false;
+
+			link.click();
+		}
+
+		if (!target.classList.contains("cbi-tab")) return false;
+
+		cleanTabUrl();
+
+		return true;
 	}
 
 	function activateTab() {
@@ -40,16 +80,18 @@
 		var observer = new MutationObserver(function() {
 			if (activate()) {
 				observer.disconnect();
-				window.clearTimeout(timer);
+				window.clearTimeout(timeout);
 			}
 		});
+
+		var timeout = window.setTimeout(function() {
+			observer.disconnect();
+		}, 5000);
+
 		observer.observe(document.documentElement, {
 			childList: true,
 			subtree: true
 		});
-		var timer = window.setTimeout(function() {
-			observer.disconnect();
-		}, 5000);
 	}
 
 	if (document.readyState === "loading")
