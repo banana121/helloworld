@@ -308,7 +308,7 @@ local function migrate_xray_protocol_nodes()
 		local sid = section[".name"]
 		local stype = section.type
 		local proto = section.v2ray_protocol
-		if type(sid) ~= "string" or not sid:match("^[%w_]+$") then
+		if type(sid) ~= "string" or not sid:match("^[A-Za-z0-9_]+$") then
 			return
 		end
 
@@ -342,7 +342,7 @@ local function migrate_xray_protocol_nodes()
 	end)
 
 	local subscribe_sid = uci:get_first("shadowsocksr", "server_subscribe")
-	if type(subscribe_sid) == "string" and subscribe_sid:match("^[%w_]+$") then
+	if type(subscribe_sid) == "string" and subscribe_sid:match("^[A-Za-z0-9_]+$") then
 		local old_options = {"xray_hy2_type", "xray_tj_type", "ss_type"}
 		for _, opt in ipairs(old_options) do
 			if uci:get("shadowsocksr", subscribe_sid, opt) then
@@ -353,10 +353,28 @@ local function migrate_xray_protocol_nodes()
 
 	if #batch_cmds > 0 then
 		batch_cmds[#batch_cmds + 1] = "commit shadowsocksr"
-		local pipe = io.popen("uci -q batch >/dev/null 2>&1", "w")
-		if pipe then
-			pipe:write(table.concat(batch_cmds, "\n") .. "\n")
-			pipe:close()
+		local tmp_path = luci.sys.exec("mktemp /tmp/ssrplus_uci_batch.XXXXXX 2>/dev/null")
+		tmp_path = tmp_path and tmp_path:match("^%s*(.-)%s*$")
+		if tmp_path and tmp_path ~= "" then
+			local f = io.open(tmp_path, "w")
+			if f then
+				local write_ok = f:write(table.concat(batch_cmds, "\n"), "\n")
+				local close_ok = f:close()
+				if write_ok and close_ok then
+					local cmd = "uci -q batch < " .. luci.util.shellquote(tmp_path) .. " >/dev/null 2>&1"
+					if luci.sys.call(cmd) ~= 0 then
+						luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: UCI batch failed'")
+					end
+				else
+					luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: write UCI batch failed'")
+				end
+				os.remove(tmp_path)
+			else
+				os.remove(tmp_path)
+				luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: cannot open temp batch file'")
+			end
+		else
+			luci.sys.call("logger -t shadowsocksr 'Xray protocol migration: cannot create temp batch file'")
 		end
 	end
 end

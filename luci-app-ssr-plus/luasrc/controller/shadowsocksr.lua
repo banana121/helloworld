@@ -355,7 +355,9 @@ local function get_clash_state_file(sid)
 end
 
 local function clash_process_running()
-	return luci.sys.call("(busybox ps -w 2>/dev/null || busybox ps) | grep ssr-retcp | grep -v grep >/dev/null") == 0
+	return luci.sys.call(
+		"(busybox ps -w 2>/dev/null || busybox ps) | grep -E '(^|[[:space:]/])ssr-retcp([[:space:]]|$)' >/dev/null 2>&1"
+	) == 0
 end
 
 local function global_client_running()

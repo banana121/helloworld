@@ -256,6 +256,9 @@ local function save_uploaded_clash_node(upload_name, final_path)
 
 	if luci.sys.call(cmd .. " >/dev/null 2>&1") ~= 0 then
 		luci.sys.call("uci -q revert shadowsocksr." .. safe_sid .. " >/dev/null 2>&1")
+		if new_section then
+			luci.sys.call("uci -q delete shadowsocksr." .. safe_sid .. " >/dev/null 2>&1")
+		end
 		return nil
 	end
 
